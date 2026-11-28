@@ -4,6 +4,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 import extras
+import ideas
+import scorer
 import trading_bot as b
 import watchlist as w
 
@@ -71,6 +73,7 @@ with st.expander("Watchlist and settings"):
     b.MAX_RISK = c2.number_input("Max risk ₹", 1.0, value=25.0)
     b.LEVERAGE = c1.number_input("Margin (x)", 1.0, value=5.0)
     b.BROKERAGE_PER_ORDER = c2.number_input("Brokerage ₹ per order", 0.0, value=5.0)
+    b.MIN_RR = st.number_input("Minimum reward:risk after charges", 1.5, 4.0, 2.0, 0.1)
     b.OTHER_CHARGES_PCT = st.number_input(
         "Taxes and slippage, % round trip", 0.0, value=0.06, format="%.3f") / 100
 
@@ -138,7 +141,11 @@ def scanner_tab():
             st.text(r["info"][key].replace(" | ", "\n").replace("; ", "\n"))
 
 
-t1, t2, t3, t4 = st.tabs(["Scanner", "Journal", "AI", "Backtest"])
+ti, t0, t1, t2, t3, t4 = st.tabs(["Trade Ideas", "Signals", "Scanner", "Journal", "AI", "Backtest"])
+with ti:
+    ideas.tab(load, symbols_from(text)[0])
+with t0:
+    scorer.signals_tab(load, symbols_from(text)[0])
 with t1:
     scanner_tab()
 with t2:
@@ -146,4 +153,4 @@ with t2:
 with t3:
     extras.ai_tab(st.session_state.get("result"))
 with t4:
-    extras.backtest_tab(load, symbols_from(text)[0])
+    scorer.backtest_tab(load, symbols_from(text)[0], extras.summary)
