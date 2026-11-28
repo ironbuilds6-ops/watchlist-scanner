@@ -39,6 +39,26 @@ def vwap(m):
     return value.groupby(day).cumsum() / m.Volume.groupby(day).cumsum().replace(0, np.nan)
 
 
+# Conditions in the order they are checked. "reach" records how many were passed.
+STEPS = {
+    "SWEEP": ["Opened inside yesterday's range and swept the level",
+              "Closed back inside within 3 candles",
+              "Strong candle (1.5x body) leaving a gap within 6 candles"],
+    "VWAP": ["15m trend agrees (9:30 to 11:30)", "Pulled back to 20 EMA or VWAP",
+             "Held VWAP", "Volume fell during pullback", "Engulfing or hammer candle"],
+    "ORB": ["Opening candle not bigger than 1.75%", "15m close outside range by 11:00",
+            "Breakout volume 1.5x", "Right side of VWAP"],
+    "ZONE": ["Untested 1H zone exists", "Price reached the zone",
+             "5m change of character inside zone", "Origin candle gives a valid entry",
+             "Room for at least 1.5R"]}
+LAST_STEPS = ["Signal by 14:30", "Fits your risk after charges"]
+
+
+def mark(reach, n):
+    if reach is not None:
+        reach[0] = max(reach[0], n)
+
+
 def prepare(m5, h1, d1):
     """Everything needed for one direction (pass mirrored prices for shorts)."""
     m5 = m5.copy()
@@ -80,21 +100,24 @@ def order(strategy, k, kind, entry, stop, why, rr=None, target=None, bars=1):
                 target=target, bars=bars, why=why)
 
 
-def sweep(day, prev_low, body):
+def sweep(day, prev_low, body, reach=None):
     o, h, l, c = (day[x].values for x in ["Open", "High", "Low", "Close"])
     below = np.where(l < prev_low)[0]
     if not len(below) or o[0] < prev_low:
         return None
+    mark(reach, 1)
     k = below[0]
     back = [r for r in range(k, min(k + 3, len(day))) if c[r] > prev_low]
     if not back:
         return None
     r = back[0]
+    mark(reach, 2)
     low = l[k:r + 1].min()
     for j in range(max(r, 1), min(r + 7, len(day) - 1)):
         if l[r + 1:j + 2].min(initial=np.inf) < low:
             return None
         if c[j] - o[j] >= 1.5 * body[j] and l[j + 1] > h[j - 1]:
+            mark(reach, 3)
             mid = (h[j - 1] + l[j + 1]) / 2
             return order("SWEEP", j + 1, "limit", mid, low - 3 * TICK,
                          f"Swept previous day level {abs(prev_low):.2f} at {hm(day.index[k])}, "
@@ -103,7 +126,7 @@ def sweep(day, prev_low, body):
     return None
 
 
-def pullback(day, m15_day):
+def pullback(day, m15_day, reach=None):
     o, h, l, c, v = (day[x].values for x in ["Open", "High", "Low", "Close", "Volume"])
     vw, ema = day.VWAP.values, day.EMA.values
     times = day.index
@@ -119,12 +142,19 @@ def pullback(day, m15_day):
         t = closed.iloc[-1]
         if not (t.Close > t.EMA > t.VWAP and t.Close > t.VWAP):
             continue
+        mark(reach, 1)
         touched = any(l[k] <= max(ema[k], vw[k]) + abs(vw[k]) * 0.001 for k in range(i - 2, i + 1))
         held = all(c[k] >= vw[k] - abs(vw[k]) * 0.002 for k in range(i - 2, i + 1))
         quiet = v[i - 3:i].mean() < v[i - 6:i - 3].mean()
         body = c[i] - o[i]
         engulf = body > 0 and c[i - 1] < o[i - 1] and c[i] >= o[i - 1] and o[i] <= c[i - 1]
         hammer = body > 0 and o[i] - l[i] >= 2 * body and h[i] - c[i] <= body
+        passed = 0
+        for ok in (touched, held, quiet, (engulf or hammer) and c[i] > vw[i]):
+            if not ok:
+                break
+            passed += 1
+        mark(reach, 1 + passed)
         if touched and held and quiet and (engulf or hammer) and c[i] > vw[i]:
             stop = l[i - 5:i + 1].min() - TICK
             return order("VWAP", i, "market", c[i], stop,
@@ -133,17 +163,21 @@ def pullback(day, m15_day):
     return None
 
 
-def opening_range(day, m15_day):
+def opening_range(day, m15_day, reach=None):
     if not len(m15_day) or hm(m15_day.index[0]) != "09:15":
         return None
     first = m15_day.iloc[0]
     top, bottom = first.High, first.Low
     if (top - bottom) / abs(first.Close) > 0.0175:
         return None
+    mark(reach, 1)
     for t, bar in m15_day.iloc[1:].iterrows():
         close_time = t + b.M15
         if hm(close_time) > "11:00":
             break
+        if bar.Close > top:
+            loud = bar.Volume >= 1.5 * bar.VOLAVG
+            mark(reach, 2 + int(loud) + int(loud and bar.Close > bar.VWAP))
         if bar.Close > top and bar.Volume >= 1.5 * bar.VOLAVG and bar.Close > bar.VWAP:
             k = day.index.searchsorted(close_time) - 1
             if k < 0 or day.index[k] + M5 != close_time:
@@ -155,13 +189,16 @@ def opening_range(day, m15_day):
     return None
 
 
-def zone_choch(day, zones, supply, now_day):
+def zone_choch(day, zones, supply, now_day, reach=None):
     o, h, l, c = (day[x].values for x in ["Open", "High", "Low", "Close"])
+    if zones:
+        mark(reach, 1)
     for z in sorted(zones, key=lambda z: -z["top"]):
         inside = np.where(l <= z["top"])[0]
         if not len(inside) or o[0] < z["bot"]:
             continue
         t0 = inside[0]
+        mark(reach, 2)
         for t in range(t0 + 3, len(day)):
             if c[t0:t + 1].min() < z["bot"]:
                 break                                       # zone failed
@@ -174,6 +211,7 @@ def zone_choch(day, zones, supply, now_day):
             level = h[highs[-1]]
             if not (c[t] > level and (c[m:t] <= level).all()):
                 continue
+            mark(reach, 3)
             bears = [k for k in range(max(m - 5, 0), min(m + 2, t)) if c[k] < o[k]]
             if not bears:
                 continue
@@ -181,6 +219,7 @@ def zone_choch(day, zones, supply, now_day):
             dist = entry - stop
             if dist <= 0 or entry > c[t]:
                 continue
+            mark(reach, 4)
             target = entry + 3 * dist
             ahead = [s["bot"] for s in supply if s["made"] <= now_day and
                      (s["broken"] is None or s["broken"] >= now_day) and s["bot"] > entry]
@@ -188,6 +227,7 @@ def zone_choch(day, zones, supply, now_day):
                 target = min(target, min(ahead))
             if target - entry < 1.5 * dist:
                 continue
+            mark(reach, 5)
             return order("ZONE", t, "limit", entry, stop,
                          f"Price returned to an untested 1H zone {abs(z['bot']):.2f} / "
                          f"{abs(z['top']):.2f}, then changed character at "
@@ -206,11 +246,17 @@ def day_orders(p):
         if prev is not None:
             start = pd.Timestamp(date) + pd.Timedelta("9h15min")
             q = quarters.get(date, m15.iloc[:0])
-            found = [sweep(day, prev.Low.min(), day.BODY.values), pullback(day, q),
-                     opening_range(day, q),
-                     zone_choch(day, fresh_zones(p, start), p["supply"], start)]
+            reach = {k: [0] for k in STEPS}
+            found = [sweep(day, prev.Low.min(), day.BODY.values, reach["SWEEP"]),
+                     pullback(day, q, reach["VWAP"]),
+                     opening_range(day, q, reach["ORB"]),
+                     zone_choch(day, fresh_zones(p, start), p["supply"], start, reach["ZONE"])]
+            reach = {k: v[0] for k, v in reach.items()}
+            for x in found:
+                if x and hm(day.index[x["k"]] + M5) <= LAST_SIGNAL:
+                    reach[x["strategy"]] += 1
             out[date] = (day, [x for x in found
-                               if x and hm(day.index[x["k"]] + M5) <= LAST_SIGNAL])
+                               if x and hm(day.index[x["k"]] + M5) <= LAST_SIGNAL], reach)
         prev = day
     return out
 
@@ -272,14 +318,15 @@ def simulate(day, x):
     return dict(status=status, fill=fill, goal=goal, gross=(exit_px - fill) / dist, net=net)
 
 
-def candidates(symbol, m5, h1, d1):
+def candidates(symbol, m5, h1, d1, reasons=None):
     """Affordable signals by date, long and short, with a 0-3 agreement score."""
     out = {}
     for sign in (1, -1):
         frames = (m5, h1, d1) if sign == 1 else (flip(m5), flip(h1), flip(d1))
         p = prepare(*frames)
-        for date, (day, orders) in day_orders(p).items():
+        for date, (day, orders, reach) in day_orders(p).items():
             out.setdefault(date, [])
+            fits = set()
             for x in orders:
                 k = x["k"]
                 time = day.index[k] + M5
@@ -289,6 +336,7 @@ def candidates(symbol, m5, h1, d1):
                 qty = size(price, dist)
                 if not qty:
                     continue
+                fits.add(x["strategy"])
                 daily = p["d1"][p["d1"].index.normalize() < time.normalize()].tail(90)
                 hours = p["h1"][p["h1"].index + b.H1 <= time].tail(80)
                 agree = [name for name, yes in (
@@ -297,7 +345,56 @@ def candidates(symbol, m5, h1, d1):
                 out[date].append(dict(x, symbol=symbol, sign=sign, time=time, qty=qty,
                                       day=day, agree=agree,
                                       cost_share=b.charges(price, qty) / (qty * dist)))
+            if reasons is not None:
+                for name, n in reach.items():
+                    passed = n + int(name in fits)
+                    reasons.append((symbol, date, sign, name, passed))
     return out
+
+
+def blockers(reasons, strategy):
+    """How many stock-days (either direction) get past each condition."""
+    best = {}
+    for symbol, date, _, name, n in reasons:
+        if name == strategy:
+            best[symbol, date] = max(n, best.get((symbol, date), 0))
+    rows, before = [], len(best)
+    for k, label in enumerate(STEPS[strategy] + LAST_STEPS, 1):
+        left = sum(n >= k for n in best.values())
+        rows.append({"Condition": label, "Passed": left, "Stopped here": before - left})
+        before = left
+    return len(best), pd.DataFrame(rows)
+
+
+def why_not(reasons, symbol, date):
+    lines = []
+    for name, steps in STEPS.items():
+        n = max((r[4] for r in reasons if r[:2] == (symbol, date) and r[3] == name), default=0)
+        labels = steps + LAST_STEPS
+        lines.append(f"{NAMES[name]}: " + ("signal" if n >= len(labels)
+                                          else "stopped at '" + labels[n] + "'"))
+    return lines
+
+
+def by_target(by_day, before, targets=(1.0, 1.5, 2.0)):
+    """The same past signals with different targets."""
+    rows = []
+    for date, day_list in by_day.items():
+        if date >= before:
+            continue
+        for c in day_list:
+            for rr in targets:
+                r = simulate(c["day"], dict(c, target=None, rr=rr))
+                if r["status"] == "closed" and pd.notna(r["net"]):
+                    rows.append((NAMES[c["strategy"]], rr, r["gross"], r["net"]))
+    x = pd.DataFrame(rows, columns=["Strategy", "Target R", "gross", "net"])
+    if not len(x):
+        return x
+    return x.groupby(["Strategy", "Target R"]).agg(
+        Trades=("net", "size"),
+        Win_before=("gross", lambda v: f"{(v > 0).mean():.0%}"),
+        Win_after=("net", lambda v: f"{(v > 0).mean():.0%}"),
+        R_before=("gross", "mean"), R_after=("net", "mean")).round(2).reset_index()
 
 
 def pick(day_list):

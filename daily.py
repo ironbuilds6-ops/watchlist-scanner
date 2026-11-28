@@ -19,7 +19,7 @@ def load5(symbol):
 
 
 def collect(symbols, now):
-    by_day, stocks, notes = {}, {}, []
+    by_day, stocks, notes, reasons = {}, {}, [], []
     bar = st.progress(0.0)
     for n, sym in enumerate(symbols, 1):
         name = sym.split(".")[0]
@@ -31,13 +31,13 @@ def collect(symbols, now):
             m15 = m5.resample("15min").agg(s.AGG).dropna()
             if w.data_problems(sym, m15, h1, d1, now):
                 raise ValueError("data unreliable (bonus, split or gaps)")
-            for date, found in s.candidates(name, m5, h1, d1).items():
+            for date, found in s.candidates(name, m5, h1, d1, reasons).items():
                 by_day.setdefault(date, []).extend(found)
             stocks[name] = (m5, h1, d1)
         except Exception as e:
             notes.append(f"{name}: {e}")
     bar.empty()
-    return by_day, stocks, notes
+    return by_day, stocks, notes, reasons
 
 
 def chart(c, goal):
@@ -120,7 +120,10 @@ def tab(symbols):
         st.session_state.daily = (*collect(symbols, now), now)
     if "daily" not in st.session_state:
         return
-    by_day, stocks, notes, at = st.session_state.daily
+    if len(st.session_state.daily) != 5:       # saved by an older version
+        del st.session_state.daily
+        return
+    by_day, stocks, notes, reasons, at = st.session_state.daily
     if not by_day:
         st.error("No stock data came back. Try again later.")
         st.text("\n".join(notes))
@@ -152,8 +155,27 @@ def tab(symbols):
             lines = s.levels(s.prepare(m5, h1, d1),
                              s.prepare(flip(m5), flip(h1), flip(d1)), last)
             st.text("\n".join(lines))
+        st.write("**What stopped each strategy**")
+        st.text("\n".join(s.why_not(reasons, name, last)))
         for x in (x for x in by_day[last] if x["symbol"] == name):
             st.write(f"**{s.NAMES[x['strategy']]}:** {x['why']}")
+
+    st.subheader("Which rule blocks trades")
+    key = st.selectbox("Strategy", list(s.NAMES), format_func=s.NAMES.get)
+    total, table = s.blockers(reasons, key)
+    st.caption(f"{total} stock-days checked, either direction. Read from the top down.")
+    st.dataframe(table, hide_index=True, width="stretch")
+    st.download_button("Download blocker report", pd.concat(
+        [s.blockers(reasons, k)[1].assign(Strategy=v) for k, v in s.NAMES.items()]
+    ).to_csv(index=False), "blockers.csv", "text/csv")
+
+    st.subheader("Win rate by target")
+    targets = s.by_target(by_day, at.date())
+    st.dataframe(targets, hide_index=True, width="stretch")
+    st.caption("Same signals, only the target changed. A higher win rate can still lose "
+               "money after charges: check R_after.")
+    st.download_button("Download target comparison", targets.to_csv(index=False),
+                       "targets.csv", "text/csv")
 
     st.subheader("Past record (about 60 days)")
     every, daily = s.history(by_day, at.date())
