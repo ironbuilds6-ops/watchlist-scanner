@@ -1,0 +1,396 @@
+"""Four intraday strategies on 5-minute data, plus an order simulator. Places no orders.
+All rules are written for LONG trades; SHORT trades reuse them on mirrored prices."""
+import numpy as np
+import pandas as pd
+import trading_bot as b
+from strategy_lab import flip
+
+M5 = pd.Timedelta("5min")
+TICK = 0.05
+LAST_SIGNAL = "14:30"      # no new orders after this time
+EXIT_BAR = "15:05"         # open trades close at the end of this candle (15:10)
+NAMES = {"SWEEP": "Liquidity Sweep + FVG", "VWAP": "VWAP + 20 EMA Pullback",
+         "ORB": "Opening Range Breakout", "ZONE": "1H Zone + CHoCH"}
+AGG = dict(Open="first", High="max", Low="min", Close="last", Volume="sum")
+
+
+def hm(t):
+    return t.strftime("%H:%M")
+
+
+def trend(df):
+    """Same result as trading_bot.trend (+1, -1, 0), computed much faster."""
+    h, l = df.High.values, df.Low.values
+    if len(h) < 5:
+        return 0
+    view = np.lib.stride_tricks.sliding_window_view
+    hi = h[2:-2][h[2:-2] == view(h, 5).max(axis=1)]
+    lo = l[2:-2][l[2:-2] == view(l, 5).min(axis=1)]
+    if len(hi) < 2 or len(lo) < 2:
+        return 0
+    if hi[-1] > hi[-2] and lo[-1] > lo[-2]:
+        return 1
+    return -1 if hi[-1] < hi[-2] and lo[-1] < lo[-2] else 0
+
+
+def vwap(m):
+    day = m.index.date
+    value = (m.High + m.Low + m.Close) / 3 * m.Volume
+    return value.groupby(day).cumsum() / m.Volume.groupby(day).cumsum().replace(0, np.nan)
+
+
+def prepare(m5, h1, d1):
+    """Everything needed for one direction (pass mirrored prices for shorts)."""
+    m5 = m5.copy()
+    m5["VWAP"] = vwap(m5)
+    m5["EMA"] = m5.Close.ewm(span=20, adjust=False).mean()
+    m5["BODY"] = (m5.Close - m5.Open).abs().rolling(20).mean().shift()
+    m15 = m5[list(AGG)].resample("15min").agg(AGG).dropna()
+    m15["VWAP"] = m5.VWAP.resample("15min").last().reindex(m15.index)   # exact 5m VWAP
+    m15["EMA"] = m15.Close.ewm(span=20, adjust=False).mean()
+    m15["VOLAVG"] = m15.Volume.rolling(20).mean().shift()
+
+    zones, h, c = b.find_zones(h1, b.H1), h1.High.values, h1.Close.values
+    demand, supply = [], []
+    for z in zones:
+        if not z["top"] > z["bot"]:
+            continue
+        i = h1.index.searchsorted(z["made"] - b.H1)        # the strong exit candle
+        after = h1[h1.index >= z["made"]]
+        if z["kind"] == "demand":
+            hit = after.index[after.Low <= z["top"]]
+            if i < 10 or not c[i] > h[i - 10:i].max():     # must break structure
+                continue
+            demand.append({**z, "touch": hit[0] if len(hit) else None})
+        else:
+            broken = after.index[after.Close > z["top"]]
+            supply.append({**z, "broken": broken[0] if len(broken) else None})
+    return dict(m5=m5, m15=m15, h1=h1, d1=d1, demand=demand, supply=supply)
+
+
+def fresh_zones(p, now):
+    """Demand zones no earlier day has returned to."""
+    return [z for z in p["demand"] if z["made"] <= now.normalize() + pd.Timedelta("9h15min")
+            and (z["touch"] is None or z["touch"] >= now.normalize())]
+
+
+def order(strategy, k, kind, entry, stop, why, rr=None, target=None, bars=1):
+    """k is the 5m candle (position in the day) whose close gives the signal."""
+    return dict(strategy=strategy, k=k, kind=kind, entry=entry, stop=stop, rr=rr,
+                target=target, bars=bars, why=why)
+
+
+def sweep(day, prev_low, body):
+    o, h, l, c = (day[x].values for x in ["Open", "High", "Low", "Close"])
+    below = np.where(l < prev_low)[0]
+    if not len(below) or o[0] < prev_low:
+        return None
+    k = below[0]
+    back = [r for r in range(k, min(k + 3, len(day))) if c[r] > prev_low]
+    if not back:
+        return None
+    r = back[0]
+    low = l[k:r + 1].min()
+    for j in range(max(r, 1), min(r + 7, len(day) - 1)):
+        if l[r + 1:j + 2].min(initial=np.inf) < low:
+            return None
+        if c[j] - o[j] >= 1.5 * body[j] and l[j + 1] > h[j - 1]:
+            mid = (h[j - 1] + l[j + 1]) / 2
+            return order("SWEEP", j + 1, "limit", mid, low - 3 * TICK,
+                         f"Swept previous day level {abs(prev_low):.2f} at {hm(day.index[k])}, "
+                         "closed back inside, then a strong candle left a fair value gap. "
+                         "Entry is the middle of the gap.", rr=2.5, bars=12)
+    return None
+
+
+def pullback(day, m15_day):
+    o, h, l, c, v = (day[x].values for x in ["Open", "High", "Low", "Close", "Volume"])
+    vw, ema = day.VWAP.values, day.EMA.values
+    times = day.index
+    for i in range(6, len(day)):
+        now = times[i] + M5
+        if hm(now) > "11:30":
+            break
+        if hm(now) < "09:30":
+            continue
+        closed = m15_day[m15_day.index + b.M15 <= now]
+        if not len(closed):
+            continue
+        t = closed.iloc[-1]
+        if not (t.Close > t.EMA > t.VWAP and t.Close > t.VWAP):
+            continue
+        touched = any(l[k] <= max(ema[k], vw[k]) + abs(vw[k]) * 0.001 for k in range(i - 2, i + 1))
+        held = all(c[k] >= vw[k] - abs(vw[k]) * 0.002 for k in range(i - 2, i + 1))
+        quiet = v[i - 3:i].mean() < v[i - 6:i - 3].mean()
+        body = c[i] - o[i]
+        engulf = body > 0 and c[i - 1] < o[i - 1] and c[i] >= o[i - 1] and o[i] <= c[i - 1]
+        hammer = body > 0 and o[i] - l[i] >= 2 * body and h[i] - c[i] <= body
+        if touched and held and quiet and (engulf or hammer) and c[i] > vw[i]:
+            stop = l[i - 5:i + 1].min() - TICK
+            return order("VWAP", i, "market", c[i], stop,
+                         f"15m trend above 20 EMA and VWAP; quiet pullback, then a "
+                         f"{'engulfing' if engulf else 'hammer'} candle at {hm(now)}.", rr=2.0)
+    return None
+
+
+def opening_range(day, m15_day):
+    if not len(m15_day) or hm(m15_day.index[0]) != "09:15":
+        return None
+    first = m15_day.iloc[0]
+    top, bottom = first.High, first.Low
+    if (top - bottom) / abs(first.Close) > 0.0175:
+        return None
+    for t, bar in m15_day.iloc[1:].iterrows():
+        close_time = t + b.M15
+        if hm(close_time) > "11:00":
+            break
+        if bar.Close > top and bar.Volume >= 1.5 * bar.VOLAVG and bar.Close > bar.VWAP:
+            k = day.index.searchsorted(close_time) - 1
+            if k < 0 or day.index[k] + M5 != close_time:
+                return None
+            return order("ORB", k, "market", bar.Close, (top + bottom) / 2,
+                         f"15m candle closed beyond the opening range {abs(top):.2f} at "
+                         f"{hm(close_time)} with {bar.Volume / bar.VOLAVG:.1f}x volume, "
+                         "on the right side of VWAP.", rr=2.0)
+    return None
+
+
+def zone_choch(day, zones, supply, now_day):
+    o, h, l, c = (day[x].values for x in ["Open", "High", "Low", "Close"])
+    for z in sorted(zones, key=lambda z: -z["top"]):
+        inside = np.where(l <= z["top"])[0]
+        if not len(inside) or o[0] < z["bot"]:
+            continue
+        t0 = inside[0]
+        for t in range(t0 + 3, len(day)):
+            if c[t0:t + 1].min() < z["bot"]:
+                break                                       # zone failed
+            m = t0 + int(np.argmin(l[t0:t + 1]))
+            if m <= t0 or m >= t or l[m] > z["top"]:
+                continue
+            highs = [k for k in range(2, m) if h[k] == h[k - 2:k + 3].max()]
+            if not highs:
+                continue
+            level = h[highs[-1]]
+            if not (c[t] > level and (c[m:t] <= level).all()):
+                continue
+            bears = [k for k in range(max(m - 5, 0), min(m + 2, t)) if c[k] < o[k]]
+            if not bears:
+                continue
+            entry, stop = h[bears[-1]], l[m] - TICK
+            dist = entry - stop
+            if dist <= 0 or entry > c[t]:
+                continue
+            target = entry + 3 * dist
+            ahead = [s["bot"] for s in supply if s["made"] <= now_day and
+                     (s["broken"] is None or s["broken"] >= now_day) and s["bot"] > entry]
+            if ahead:
+                target = min(target, min(ahead))
+            if target - entry < 1.5 * dist:
+                continue
+            return order("ZONE", t, "limit", entry, stop,
+                         f"Price returned to an untested 1H zone {abs(z['bot']):.2f} / "
+                         f"{abs(z['top']):.2f}, then changed character at "
+                         f"{hm(day.index[t] + M5)}. Entry is a retest of the origin candle.",
+                         target=target, bars=12)
+    return None
+
+
+def day_orders(p):
+    """{date: [orders]} for one direction."""
+    m5, m15 = p["m5"], p["m15"]
+    days = {d: x for d, x in m5.groupby(m5.index.date)}
+    quarters = {d: x for d, x in m15.groupby(m15.index.date)}
+    out, prev = {}, None
+    for date, day in days.items():
+        if prev is not None:
+            start = pd.Timestamp(date) + pd.Timedelta("9h15min")
+            q = quarters.get(date, m15.iloc[:0])
+            found = [sweep(day, prev.Low.min(), day.BODY.values), pullback(day, q),
+                     opening_range(day, q),
+                     zone_choch(day, fresh_zones(p, start), p["supply"], start)]
+            out[date] = (day, [x for x in found
+                               if x and hm(day.index[x["k"]] + M5) <= LAST_SIGNAL])
+        prev = day
+    return out
+
+
+def size(price, dist):
+    qty = int(b.CAPITAL * b.LEVERAGE // price)
+    while qty > 0 and qty * dist + b.charges(price, qty) > b.MAX_RISK:
+        qty -= 1
+    return qty
+
+
+def simulate(day, x):
+    """Walks the candles after the signal. If stop and target share a candle, stop wins.
+    status: pending | cancelled | open | closed."""
+    o, h, l, c = (day[v].values for v in ["Open", "High", "Low", "Close"])
+    idx, s, stop, n = day.index, x["k"] + 1, x["stop"], len(day)
+    goal = x["target"] if x["target"] is not None else \
+        x["entry"] + x["rr"] * (x["entry"] - stop)
+    fill = None
+    if x["kind"] == "market":
+        if s >= n:
+            return dict(status="pending")
+        fill, f = o[s], s
+        if fill <= stop:
+            return dict(status="cancelled", at=idx[s] + M5)
+        if x["target"] is None:
+            goal = fill + x["rr"] * (fill - stop)
+    else:
+        for k in range(s, min(s + x["bars"], n)):
+            if l[k] <= x["entry"]:
+                fill, f = min(o[k], x["entry"]), k
+                if fill <= stop:
+                    return dict(status="cancelled", at=idx[k] + M5)
+                break
+            if h[k] >= goal or hm(idx[k]) >= "15:00":      # ran away, or too late
+                return dict(status="cancelled", at=idx[k] + M5)
+        if fill is None:
+            if n >= s + x["bars"]:
+                return dict(status="cancelled", at=idx[s + x["bars"] - 1] + M5)
+            return dict(status="pending")
+    exit_px, status = None, "closed"
+    for k in range(f, n):
+        if l[k] <= stop:
+            exit_px = min(o[k], stop) if k > f else stop
+        elif h[k] >= goal and (k > f or x["kind"] == "market"):
+            exit_px = goal
+        elif hm(idx[k]) >= EXIT_BAR:
+            exit_px = c[k]
+        if exit_px is not None:
+            break
+    if exit_px is None:
+        exit_px, status = c[-1], "open"
+    dist, price = fill - stop, abs(fill)
+    qty = size(price, dist)
+    net = np.nan
+    if qty:
+        cost = b.charges(price, qty)
+        net = (qty * (exit_px - fill) - cost) / (qty * dist + cost)
+    return dict(status=status, fill=fill, goal=goal, gross=(exit_px - fill) / dist, net=net)
+
+
+def candidates(symbol, m5, h1, d1):
+    """Affordable signals by date, long and short, with a 0-3 agreement score."""
+    out = {}
+    for sign in (1, -1):
+        frames = (m5, h1, d1) if sign == 1 else (flip(m5), flip(h1), flip(d1))
+        p = prepare(*frames)
+        for date, (day, orders) in day_orders(p).items():
+            out.setdefault(date, [])
+            for x in orders:
+                k = x["k"]
+                time = day.index[k] + M5
+                price, dist = abs(x["entry"]), x["entry"] - x["stop"]
+                if dist <= 0:
+                    continue
+                qty = size(price, dist)
+                if not qty:
+                    continue
+                daily = p["d1"][p["d1"].index.normalize() < time.normalize()].tail(90)
+                hours = p["h1"][p["h1"].index + b.H1 <= time].tail(80)
+                agree = [name for name, yes in (
+                    ("1D trend", trend(daily) == 1), ("1H trend", trend(hours) == 1),
+                    ("VWAP side", day.Close.iloc[k] > day.VWAP.iloc[k])) if yes]
+                out[date].append(dict(x, symbol=symbol, sign=sign, time=time, qty=qty,
+                                      day=day, agree=agree,
+                                      cost_share=b.charges(price, qty) / (qty * dist)))
+    return out
+
+
+def pick(day_list):
+    """The one daily trade, chosen with no hindsight. Returns (candidate, result)."""
+    free = pd.Timestamp.min
+    for time in sorted({c["time"] for c in day_list}):
+        if time < free:
+            continue
+        now = [c for c in day_list if c["time"] == time]
+        best = min(now, key=lambda c: (
+            -len({d["strategy"] for d in now if d["symbol"] == c["symbol"]
+                  and d["sign"] == c["sign"]}),
+            -len(c["agree"]), c["cost_share"], c["symbol"], c["strategy"]))
+        result = simulate(best["day"], best)
+        if result["status"] != "cancelled":
+            return best, result
+        free = result["at"]
+    return None, None
+
+
+def losing_run(values):
+    worst = run = 0
+    for v in values:
+        run = run + 1 if v <= 0 else 0
+        worst = max(worst, run)
+    return worst
+
+
+def history(by_day, before):
+    """Filled past trades: every signal, and the daily pick."""
+    every, daily = [], []
+    for date, day_list in sorted(by_day.items()):
+        if date >= before:
+            continue
+        chosen, _ = pick(day_list)
+        for c in sorted(day_list, key=lambda c: c["time"]):
+            r = simulate(c["day"], c)
+            if r["status"] == "closed" and pd.notna(r["net"]):
+                row = dict(date=date, symbol=c["symbol"], strategy=NAMES[c["strategy"]],
+                           side="LONG" if c["sign"] == 1 else "SHORT",
+                           gross=r["gross"], net=r["net"])
+                every.append(row)
+                if c is chosen:
+                    daily.append(row)
+    return pd.DataFrame(every), pd.DataFrame(daily)
+
+
+def summary(every, daily):
+    rows = []
+    groups = [(n, every[every.strategy == n] if len(every) else every) for n in NAMES.values()]
+    for name, x in groups + [("YOUR DAILY PICK", daily)]:
+        if not len(x):
+            rows.append({"Strategy": name, "Trades": 0, "Verdict": "no trades"})
+            continue
+        net = x.net.mean()
+        rows.append({"Strategy": name, "Trades": len(x), "Win": f"{(x.net > 0).mean():.0%}",
+                     "R before charges": round(x.gross.mean(), 2),
+                     "R after charges": round(net, 2),
+                     "Worst losing run": losing_run(x.net),
+                     "Verdict": "too few" if len(x) < 30 else
+                     "positive, unproven" if net > 0 else "lost money"})
+    return pd.DataFrame(rows)
+
+
+def levels(p_long, p_short, date):
+    """Plain-language levels for one stock, so every stock has an analysis."""
+    m5, m15 = p_long["m5"], p_long["m15"]
+    day = m5[m5.index.date == date]
+    prev = m5[m5.index.date < date]
+    if not len(day) or not len(prev):
+        return ["Not enough data."]
+    prev = prev[prev.index.date == prev.index[-1].date()]
+    price, vw, high, low = day.Close.iloc[-1], day.VWAP.iloc[-1], prev.High.max(), prev.Low.min()
+    q = m15[m15.index.date == date]
+    t = q.iloc[-1]
+    trend = "up (above 20 EMA and VWAP)" if t.Close > t.EMA > t.VWAP else \
+        "down (below 20 EMA and VWAP)" if t.Close < t.EMA < t.VWAP else "mixed"
+    top, bottom = q.High.iloc[0], q.Low.iloc[0]
+    wide = (top - bottom) / q.Close.iloc[0]
+    lines = [f"Price {price:.2f}, VWAP {vw:.2f}",
+             f"1) Sweep: previous day high {high:.2f} "
+             f"({'taken' if day.High.max() > high else 'not taken'}), low {low:.2f} "
+             f"({'taken' if day.Low.min() < low else 'not taken'})",
+             f"2) VWAP pullback: 15m trend {trend}",
+             f"3) Opening range {bottom:.2f} to {top:.2f}, size {wide:.1%}"
+             + (", too big: skip" if wide > 0.0175 else "")]
+    start = pd.Timestamp(date) + pd.Timedelta("9h15min")
+    for p, label, sign in ((p_long, "demand", 1), (p_short, "supply", -1)):
+        near = [z for z in fresh_zones(p, start) if z["top"] < sign * price]
+        if near:
+            z = max(near, key=lambda z: z["top"])
+            a, c = sorted((abs(z["bot"]), abs(z["top"])))
+            lines.append(f"4) Nearest untested 1H {label}: {a:.2f} to {c:.2f}")
+        else:
+            lines.append(f"4) No untested 1H {label} found beyond price")
+    return lines

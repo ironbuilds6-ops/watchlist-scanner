@@ -3,6 +3,7 @@ import io
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import daily
 import extras
 import ideas
 import scorer
@@ -141,7 +142,9 @@ def scanner_tab():
             st.text(r["info"][key].replace(" | ", "\n").replace("; ", "\n"))
 
 
-ti, t0, t1, t2, t3, t4 = st.tabs(["Trade Ideas", "Signals", "Scanner", "Journal", "AI", "Backtest"])
+td, ti, t0, t1, t2, t3, t4 = st.tabs(["Today's Trade", "Trade Ideas", "Signals", "Scanner", "Journal", "AI", "Backtest"])
+with td:
+    daily.tab(symbols_from(text)[0])
 with ti:
     ideas.tab(load, symbols_from(text)[0])
 with t0:
