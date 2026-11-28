@@ -1,0 +1,132 @@
+"""All Setups tab (every signal, scored) and the Backtest tab for the four strategies."""
+import pandas as pd
+import streamlit as st
+import daily
+import strats as s
+import trading_bot as b
+
+
+def card(c, result, today, now, past):
+    entry, stop = abs(c["entry"]), abs(c["stop"])
+    goal = c["target"] if c["target"] is not None else \
+        c["entry"] + c["rr"] * (c["entry"] - c["stop"])
+    cost = b.charges(entry, c["qty"])
+    loss = c["qty"] * (c["entry"] - c["stop"]) + cost
+    profit = c["qty"] * (goal - c["entry"]) - cost
+    side = "LONG" if c["sign"] == 1 else "SHORT"
+    with st.container(border=True):
+        st.write(f"**{c['symbol']} {side} · score {c['score']}/100**")
+        st.write(f"{s.NAMES[c['strategy']]} · signal {c['time']:%H:%M}")
+        if result["status"] == "cancelled":
+            st.caption("CANCELLED: the order did not fill.")
+        else:
+            kind, text = daily.status_text(c, result, today, now)
+            if result["status"] == "closed":
+                text = "Finished." if today else text
+            getattr(st, kind)(text)
+        st.write(f"{'Limit' if c['kind'] == 'limit' else 'Market'} entry {entry:.2f} · "
+                 f"Stop {stop:.2f} · Target {abs(goal):.2f}")
+        st.write(f"Qty {c['qty']} · loses about ₹{loss:.1f} · makes about ₹{profit:.1f}")
+        if result["status"] in ("open", "closed"):
+            st.write(f"{'Result' if result['status'] == 'closed' else 'So far'}: "
+                     f"{result['net']:+.2f}R after charges")
+        same = past[(past.strategy == s.NAMES[c["strategy"]])
+                    & (past.band == s.band(c["score"]))] if len(past) else past
+        if len(same) < 30:
+            st.caption(f"Past trades in this score band: {len(same)}, too few to judge.")
+        else:
+            text = (f"Past {len(same)} trades in this score band: "
+                    f"{(same.net > 0).mean():.0%} won after charges, "
+                    f"average {same.net.mean():+.2f}R.")
+            (st.error if same.net.mean() <= 0 else st.info)(text)
+        with st.expander("Analysis, score and chart"):
+            st.write("**Why:** " + c["why"])
+            st.dataframe(pd.DataFrame(c["parts"], columns=["Check", "Points", "Out of"]),
+                         hide_index=True, width="stretch")
+            if st.toggle("Show chart", key=f"ch{c['symbol']}{c['strategy']}{c['sign']}"):
+                st.plotly_chart(daily.chart(c, goal), width="stretch",
+                                config={"displayModeBar": False},
+                                key=f"fig{c['symbol']}{c['strategy']}{c['sign']}")
+
+
+def setups_tab(symbols):
+    st.write("**Every trade that matches one of your four strategies**, highest score first.")
+    st.caption("Score = setup quality (50) + 1D, 1H, VWAP and charges (50). It ranks "
+               "setups. It is not a win probability; the Backtest tab shows if it works.")
+    data = daily.get_data(symbols, "setups")
+    if not data:
+        return
+    by_day, stocks, notes, reasons, at = data
+    last = max(by_day)
+    today = last == at.date()
+    st.caption(f"Session {last:%d %b}, checked {at:%d %b %H:%M} IST. Data may be delayed.")
+    chosen = st.multiselect("Strategies", list(s.NAMES), default=list(s.NAMES),
+                            format_func=s.NAMES.get, key="su_s")
+    low = st.slider("Minimum score", 0, 90, 0, 5, key="su_m")
+    found = [(c, s.simulate(c["day"], c)) for c in by_day[last]
+             if c["strategy"] in chosen and c["score"] >= low]
+    # active orders first, then by score
+    found.sort(key=lambda x: (not (today and x[1]["status"] == "pending"), -x[0]["score"]))
+    if not found:
+        st.info("No setup matches on this session.")
+    past = s.trades(by_day, at.date())
+    for c, result in found:
+        card(c, result, today, at, past)
+
+
+def backtest_tab(symbols):
+    st.write("**Backtest of all four strategies** on about 60 days of 5-minute data.")
+    data = daily.get_data(symbols, "backtest")
+    if not data:
+        return
+    by_day, stocks, notes, reasons, at = data
+    chosen = st.multiselect("Strategies", list(s.NAMES.values()),
+                            default=list(s.NAMES.values()), key="bt_s")
+    names = st.multiselect("Stocks", list(stocks), default=list(stocks), key="bt_n")
+    side = st.radio("Direction", ["Both", "LONG", "SHORT"], horizontal=True, key="bt_d")
+    option = st.radio("Target", ["Strategy's own", "1R", "1.5R", "2R"], horizontal=True,
+                      key="bt_t")
+    low = st.slider("Minimum score", 0, 90, 0, 5, key="bt_m")
+    one = st.checkbox("Only the one-trade-a-day pick", key="bt_o")
+    rr = None if option == "Strategy's own" else float(option[:-1])
+    x = s.trades(by_day, at.date(), rr)
+    if len(x):
+        x = x[x.strategy.isin(chosen) & x.symbol.isin(names) & (x.score >= low)]
+        if side != "Both":
+            x = x[x.side == side]
+        if one:
+            x = x[x.daily_pick]      # picked first, then your filters are applied
+    if not len(x):
+        st.info("No past trades match these filters.")
+        return
+    dates = sorted(d for d in by_day if d < at.date())
+    st.caption(f"{dates[0]:%d %b} to {dates[-1]:%d %b}, {len(dates)} sessions. After "
+               "estimated charges, no slippage. R is the amount risked.")
+    total = s.stats(x)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Trades", total["Trades"])
+    c2.metric("Won after charges", total["Win after charges"])
+    c3.metric("Average R", f"{total['R after']:+.2f}")
+
+    def table(groups, label):
+        rows = [{label: name, **s.stats(g)} for name, g in groups if len(g)]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+    st.write("**By strategy**")
+    table(x.groupby("strategy"), "Strategy")
+    st.write("**Does a higher score do better?**")
+    table(x.groupby("band"), "Score")
+    st.write("**Older two thirds against the newest third**")
+    cut = dates[len(dates) * 2 // 3]
+    table((("Older", x[x.date < cut]), ("Newest", x[x.date >= cut])), "Period")
+    st.caption("Trust a filter only if it is positive in both periods with 30 or more "
+               "trades in each. Trying many filters will make one look good by luck.")
+    st.write("**Running total in R**")
+    st.line_chart(x.groupby("date").net.sum().cumsum())
+    with st.expander("All trades"):
+        st.dataframe(x.round(2), hide_index=True)
+    st.download_button("Download backtest trades", x.to_csv(index=False),
+                       "backtest_trades.csv", "text/csv")
+    if notes:
+        with st.expander("Stocks not tested"):
+            st.text("\n".join(notes))

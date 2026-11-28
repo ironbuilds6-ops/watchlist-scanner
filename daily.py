@@ -40,6 +40,24 @@ def collect(symbols, now):
     return by_day, stocks, notes, reasons
 
 
+def get_data(symbols, key):
+    """One shared download for the three strategy tabs."""
+    if st.button("Load / refresh data", type="primary", width="stretch", key="load_" + key):
+        load5.clear()
+        now = scorer.clock()
+        st.session_state.strategy_data = (*collect(symbols, now), now)
+        st.rerun()
+    data = st.session_state.get("strategy_data")
+    if not data:
+        st.info("Tap Load / refresh data. It can take a minute or more.")
+        return None
+    if not data[0]:
+        st.error("No stock data came back. Try again later.")
+        st.text("\n".join(data[2]))
+        return None
+    return data
+
+
 def chart(c, goal):
     day = c["day"]
     sign = c["sign"]
@@ -90,7 +108,8 @@ def show_pick(c, r, today, now):
         action = "Buy at market near" if long else "Sell (short) at market near"
     with st.container(border=True):
         st.subheader(f"{c['symbol']} {'LONG' if long else 'SHORT'}")
-        st.write(f"**{s.NAMES[c['strategy']]}** · signal {c['time']:%H:%M}")
+        st.write(f"**{s.NAMES[c['strategy']]}** · signal {c['time']:%H:%M} · "
+                 f"score {c['score']}/100")
         kind, text = status_text(c, r, today, now)
         getattr(st, kind)(text)
         st.write(f"**{action} {entry:.2f}** · Stop {stop:.2f} · Target {abs(goal):.2f}")
@@ -106,7 +125,8 @@ def show_pick(c, r, today, now):
         if r["status"] in ("open", "closed"):
             word = "Result" if r["status"] == "closed" else "So far"
             st.write(f"{word}: {r['net']:+.2f}R after charges")
-        st.plotly_chart(chart(c, goal), width="stretch", config={"displayModeBar": False})
+        st.plotly_chart(chart(c, goal), width="stretch", config={"displayModeBar": False},
+                        key="pick_chart")
 
 
 def tab(symbols):
@@ -114,20 +134,10 @@ def tab(symbols):
              "close by 15:10.")
     st.warning("A daily pick is not a high-probability promise. Read the past record below "
                "and paper trade first. Some days may have no trade.")
-    if st.button("Get today's trade", type="primary", width="stretch"):
-        load5.clear()
-        now = scorer.clock()
-        st.session_state.daily = (*collect(symbols, now), now)
-    if "daily" not in st.session_state:
+    data = get_data(symbols, "today")
+    if not data:
         return
-    if len(st.session_state.daily) != 5:       # saved by an older version
-        del st.session_state.daily
-        return
-    by_day, stocks, notes, reasons, at = st.session_state.daily
-    if not by_day:
-        st.error("No stock data came back. Try again later.")
-        st.text("\n".join(notes))
-        return
+    by_day, stocks, notes, reasons, at = data
     last = max(by_day)
     today = last == at.date()
     st.caption(f"Checked {at:%d %b %H:%M} IST. Yahoo data may be delayed: confirm every "

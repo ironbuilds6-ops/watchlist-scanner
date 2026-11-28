@@ -94,10 +94,18 @@ def fresh_zones(p, now):
             and (z["touch"] is None or z["touch"] >= now.normalize())]
 
 
-def order(strategy, k, kind, entry, stop, why, rr=None, target=None, bars=1):
+def tier(value, levels, default):
+    """First (test, points) pair that passes, for scoring."""
+    for limit, points in levels:
+        if value >= limit:
+            return points
+    return default
+
+
+def order(strategy, k, kind, entry, stop, why, rr=None, target=None, bars=1, quality=()):
     """k is the 5m candle (position in the day) whose close gives the signal."""
     return dict(strategy=strategy, k=k, kind=kind, entry=entry, stop=stop, rr=rr,
-                target=target, bars=bars, why=why)
+                target=target, bars=bars, why=why, quality=list(quality))
 
 
 def sweep(day, prev_low, body, reach=None):
@@ -122,7 +130,12 @@ def sweep(day, prev_low, body, reach=None):
             return order("SWEEP", j + 1, "limit", mid, low - 3 * TICK,
                          f"Swept previous day level {abs(prev_low):.2f} at {hm(day.index[k])}, "
                          "closed back inside, then a strong candle left a fair value gap. "
-                         "Entry is the middle of the gap.", rr=2.5, bars=12)
+                         "Entry is the middle of the gap.", rr=2.5, bars=12, quality=[
+                             ("Fast close back inside", {0: 15, 1: 10}.get(r - k, 5), 15),
+                             ("Strength of the reversal candle",
+                              tier((c[j] - o[j]) / body[j], [(2.5, 20), (2.0, 14)], 8), 20),
+                             ("Size of the gap", tier((l[j + 1] - h[j - 1]) / abs(c[j]),
+                                                      [(0.001, 15), (0.0005, 10)], 5), 15)])
     return None
 
 
@@ -159,7 +172,14 @@ def pullback(day, m15_day, reach=None):
             stop = l[i - 5:i + 1].min() - TICK
             return order("VWAP", i, "market", c[i], stop,
                          f"15m trend above 20 EMA and VWAP; quiet pullback, then a "
-                         f"{'engulfing' if engulf else 'hammer'} candle at {hm(now)}.", rr=2.0)
+                         f"{'engulfing' if engulf else 'hammer'} candle at {hm(now)}.", rr=2.0,
+                         quality=[
+                             ("How quiet the pullback was",
+                              tier(-v[i - 3:i].mean() / v[i - 6:i - 3].mean(),
+                                   [(-0.6, 20), (-0.8, 14)], 8), 20),
+                             ("Candle pattern", 15 if engulf else 10, 15),
+                             ("Stayed on the right side of VWAP",
+                              15 if (l[i - 2:i + 1] >= vw[i - 2:i + 1]).all() else 8, 15)])
     return None
 
 
@@ -185,7 +205,14 @@ def opening_range(day, m15_day, reach=None):
             return order("ORB", k, "market", bar.Close, (top + bottom) / 2,
                          f"15m candle closed beyond the opening range {abs(top):.2f} at "
                          f"{hm(close_time)} with {bar.Volume / bar.VOLAVG:.1f}x volume, "
-                         "on the right side of VWAP.", rr=2.0)
+                         "on the right side of VWAP.", rr=2.0, quality=[
+                             ("Breakout volume",
+                              tier(bar.Volume / bar.VOLAVG, [(3, 20), (2, 14)], 8), 20),
+                             ("Narrow opening range",
+                              tier(-(top - bottom) / abs(first.Close),
+                                   [(-0.008, 15), (-0.012, 10)], 5), 15),
+                             ("Early breakout", 15 if hm(close_time) <= "10:00" else
+                              10 if hm(close_time) <= "10:30" else 5, 15)])
     return None
 
 
@@ -232,7 +259,14 @@ def zone_choch(day, zones, supply, now_day, reach=None):
                          f"Price returned to an untested 1H zone {abs(z['bot']):.2f} / "
                          f"{abs(z['top']):.2f}, then changed character at "
                          f"{hm(day.index[t] + M5)}. Entry is a retest of the origin candle.",
-                         target=target, bars=12)
+                         target=target, bars=12, quality=[
+                             ("Room to the target",
+                              tier((target - entry) / dist, [(2.99, 20), (2.0, 12)], 6), 20),
+                             ("Narrow zone",
+                              tier(-(z["top"] - z["bot"]) / abs(entry),
+                                   [(-0.005, 15), (-0.01, 10)], 5), 15),
+                             ("Quick change of character",
+                              15 if t - t0 <= 6 else 10 if t - t0 <= 12 else 5, 15)])
     return None
 
 
@@ -342,9 +376,16 @@ def candidates(symbol, m5, h1, d1, reasons=None):
                 agree = [name for name, yes in (
                     ("1D trend", trend(daily) == 1), ("1H trend", trend(hours) == 1),
                     ("VWAP side", day.Close.iloc[k] > day.VWAP.iloc[k])) if yes]
+                share = b.charges(price, qty) / (qty * dist)
+                parts = [("1D trend agrees", 15 * ("1D trend" in agree), 15),
+                         ("1H trend agrees", 10 * ("1H trend" in agree), 10),
+                         ("Right side of VWAP", 10 * ("VWAP side" in agree), 10),
+                         ("Charges small against the stop",
+                          15 if share <= 0.6 else 8 if share <= 1.0 else 0, 15)]
+                parts = x["quality"] + parts
                 out[date].append(dict(x, symbol=symbol, sign=sign, time=time, qty=qty,
-                                      day=day, agree=agree,
-                                      cost_share=b.charges(price, qty) / (qty * dist)))
+                                      day=day, agree=agree, cost_share=share, parts=parts,
+                                      score=int(sum(p[1] for p in parts))))
             if reasons is not None:
                 for name, n in reach.items():
                     passed = n + int(name in fits)
@@ -404,10 +445,8 @@ def pick(day_list):
         if time < free:
             continue
         now = [c for c in day_list if c["time"] == time]
-        best = min(now, key=lambda c: (
-            -len({d["strategy"] for d in now if d["symbol"] == c["symbol"]
-                  and d["sign"] == c["sign"]}),
-            -len(c["agree"]), c["cost_share"], c["symbol"], c["strategy"]))
+        best = min(now, key=lambda c: (-c["score"], c["cost_share"], c["symbol"],
+                                       c["strategy"]))
         result = simulate(best["day"], best)
         if result["status"] != "cancelled":
             return best, result
@@ -423,23 +462,46 @@ def losing_run(values):
     return worst
 
 
-def history(by_day, before):
-    """Filled past trades: every signal, and the daily pick."""
-    every, daily = [], []
+def band(score):
+    return "70-100" if score >= 70 else "50-69" if score >= 50 else "0-49"
+
+
+def trades(by_day, before, rr=None):
+    """Every filled past signal. rr=None keeps each strategy's own target."""
+    rows = []
     for date, day_list in sorted(by_day.items()):
         if date >= before:
             continue
         chosen, _ = pick(day_list)
         for c in sorted(day_list, key=lambda c: c["time"]):
-            r = simulate(c["day"], c)
+            r = simulate(c["day"], c if rr is None else dict(c, target=None, rr=rr))
             if r["status"] == "closed" and pd.notna(r["net"]):
-                row = dict(date=date, symbol=c["symbol"], strategy=NAMES[c["strategy"]],
-                           side="LONG" if c["sign"] == 1 else "SHORT",
-                           gross=r["gross"], net=r["net"])
-                every.append(row)
-                if c is chosen:
-                    daily.append(row)
-    return pd.DataFrame(every), pd.DataFrame(daily)
+                rows.append(dict(date=date, time=hm(c["time"]), symbol=c["symbol"],
+                                 strategy=NAMES[c["strategy"]],
+                                 side="LONG" if c["sign"] == 1 else "SHORT",
+                                 score=c["score"], band=band(c["score"]),
+                                 entry=round(abs(r["fill"]), 2),
+                                 stop=round(abs(c["stop"]), 2),
+                                 target=round(abs(r["goal"]), 2), qty=c["qty"],
+                                 gross=r["gross"], net=r["net"], daily_pick=c is chosen))
+    return pd.DataFrame(rows)
+
+
+def history(by_day, before):
+    every = trades(by_day, before)
+    return every, every[every.daily_pick] if len(every) else every
+
+
+def stats(x):
+    curve = x.net.cumsum()
+    return {"Trades": len(x), "Win before charges": f"{(x.gross > 0).mean():.0%}",
+            "Win after charges": f"{(x.net > 0).mean():.0%}",
+            "R before": round(x.gross.mean(), 2), "R after": round(x.net.mean(), 2),
+            "Total R": round(x.net.sum(), 1),
+            "Biggest fall R": round((curve.cummax().clip(lower=0) - curve).max(), 1),
+            "Losing run": losing_run(x.net),
+            "Verdict": "too few" if len(x) < 30 else
+            "positive, unproven" if x.net.mean() > 0 else "lost money"}
 
 
 def summary(every, daily):

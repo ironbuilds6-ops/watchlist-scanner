@@ -5,8 +5,7 @@ import plotly.graph_objects as go
 import streamlit as st
 import daily
 import extras
-import ideas
-import scorer
+import setups
 import trading_bot as b
 import watchlist as w
 
@@ -142,18 +141,18 @@ def scanner_tab():
             st.text(r["info"][key].replace(" | ", "\n").replace("; ", "\n"))
 
 
-td, ti, t0, t1, t2, t3, t4 = st.tabs(["Today's Trade", "Trade Ideas", "Signals", "Scanner", "Journal", "AI", "Backtest"])
+names = symbols_from(text)[0]
+td, ta, tb, t1, t2, t3 = st.tabs(["Today's Trade", "All Setups", "Backtest", "Scanner",
+                                  "Journal", "AI"])
 with td:
-    daily.tab(symbols_from(text)[0])
-with ti:
-    ideas.tab(load, symbols_from(text)[0])
-with t0:
-    scorer.signals_tab(load, symbols_from(text)[0])
+    daily.tab(names)
+with ta:
+    setups.setups_tab(names)
+with tb:
+    setups.backtest_tab(names)
 with t1:
     scanner_tab()
 with t2:
     extras.journal_tab()
 with t3:
     extras.ai_tab(st.session_state.get("result"))
-with t4:
-    scorer.backtest_tab(load, symbols_from(text)[0], extras.summary)
