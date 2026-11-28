@@ -3,6 +3,7 @@ import io
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import extras
 import trading_bot as b
 import watchlist as w
 
@@ -73,64 +74,76 @@ with st.expander("Watchlist and settings"):
     b.OTHER_CHARGES_PCT = st.number_input(
         "Taxes and slippage, % round trip", 0.0, value=0.06, format="%.3f") / 100
 
-if st.button("Scan watchlist", type="primary", width="stretch"):
-    st.query_params["w"] = text          # bookmark the page to keep your list
-    symbols, skipped = symbols_from(text)
-    now = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None)
-    rows, failed = [], []
-    bar = st.progress(0.0)
-    for n, sym in enumerate(symbols, 1):
-        bar.progress(n / max(len(symbols), 1), text=f"Scanning {sym}")
-        try:
-            m15, h1, d1 = load(sym)
-            m15 = m15[m15.index + b.M15 <= now]
-            h1 = h1[h1.index + b.H1 <= now]
-            key, block = w.analyse(sym, m15, h1, d1, now)
-            info = dict(line.split(":", 1) for line in block.splitlines()[1:] if ":" in line)
-            rows.append(dict(sym=sym, key=key, price=m15.Close.iloc[-1],
-                             asof=m15.index[-1] + b.M15,
-                             info={k.strip(): v.strip() for k, v in info.items()},
-                             data=(m15, h1, d1)))
-        except Exception as e:
-            failed.append(f"{sym.split('.')[0]} ({e})")
-    bar.empty()
-    rows.sort(key=lambda r: r["key"], reverse=True)
-    st.session_state.result = dict(rows=rows, failed=failed, skipped=skipped, at=now)
+def scanner_tab():
+    if st.button("Scan watchlist", type="primary", width="stretch"):
+        st.query_params["w"] = text          # bookmark the page to keep your list
+        symbols, skipped = symbols_from(text)
+        now = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None)
+        rows, failed = [], []
+        bar = st.progress(0.0)
+        for n, sym in enumerate(symbols, 1):
+            bar.progress(n / max(len(symbols), 1), text=f"Scanning {sym}")
+            try:
+                m15, h1, d1 = load(sym)
+                m15 = m15[m15.index + b.M15 <= now]
+                h1 = h1[h1.index + b.H1 <= now]
+                key, block = w.analyse(sym, m15, h1, d1, now)
+                info = dict(line.split(":", 1) for line in block.splitlines()[1:] if ":" in line)
+                rows.append(dict(sym=sym, key=key, price=m15.Close.iloc[-1],
+                                 asof=m15.index[-1] + b.M15,
+                                 info={k.strip(): v.strip() for k, v in info.items()},
+                                 data=(m15, h1, d1)))
+            except Exception as e:
+                failed.append(f"{sym.split('.')[0]} ({e})")
+        bar.empty()
+        rows.sort(key=lambda r: r["key"], reverse=True)
+        st.session_state.result = dict(rows=rows, failed=failed, skipped=skipped, at=now)
 
-res = st.session_state.get("result")
-if not res:
-    st.info("Tap Scan watchlist to start.")
-    st.stop()
+    res = st.session_state.get("result")
+    if not res:
+        st.info("Tap Scan watchlist to start.")
+        return
 
-st.write(f"Scanned {res['at']:%d %b, %H:%M} IST")
-if res["failed"]:
-    st.warning("Could not scan: " + ", ".join(res["failed"]))
-if res["skipped"]:
-    st.warning("Skipped: " + ", ".join(res["skipped"]))
-if not res["rows"]:
-    st.error("No stock data came back. Yahoo may be limiting requests. Try again later.")
-    st.stop()
+    st.write(f"Scanned {res['at']:%d %b, %H:%M} IST")
+    if res["failed"]:
+        st.warning("Could not scan: " + ", ".join(res["failed"]))
+    if res["skipped"]:
+        st.warning("Skipped: " + ", ".join(res["skipped"]))
+    if not res["rows"]:
+        st.error("No stock data came back. Yahoo may be limiting requests. Try again later.")
+        return
 
-st.subheader("Ranking")
-st.dataframe(pd.DataFrame([{"Stock": r["sym"].split(".")[0], "Price": round(r["price"], 2),
-                            "Status": r["info"]["Status"]} for r in res["rows"]]),
-             hide_index=True, width="stretch")
+    st.subheader("Ranking")
+    st.dataframe(pd.DataFrame([{"Stock": r["sym"].split(".")[0], "Price": round(r["price"], 2),
+                                "Status": r["info"]["Status"]} for r in res["rows"]]),
+                 hide_index=True, width="stretch")
 
-st.subheader("Stock details")
-by_name = {r["sym"].split(".")[0]: r for r in res["rows"]}
-name = st.selectbox("Choose a stock", list(by_name))
-r = by_name[name]
-st.metric(name, f"₹{r['price']:,.2f}")
-st.caption(f"Data up to {r['asof']:%d %b %H:%M} IST")
-st.write(f"**{r['info']['Status']}**")
-frame = st.radio("Timeframe", ["15m", "1H", "1D", "1W"], horizontal=True)
-st.plotly_chart(chart(*r["data"], frame), width="stretch",
-                config={"displayModeBar": False})
-st.caption("Green areas are demand and red are supply (shown on 1H and 1D).")
-labels = {"Plan": "Trade plan", "Rank": "Trend alignment", "Trend": "Trend",
-          "1D zone": "Daily zones", "1H zone": "1H zones", "Levels": "Support and resistance",
-          "15m": "EMA, volume and break levels", "Liquid.": "Liquidity", "FVG 15m": "15m FVG"}
-for key, label in labels.items():
-    if key in r["info"]:
-        st.markdown(f"**{label}**")
-        st.text(r["info"][key].replace(" | ", "\n").replace("; ", "\n"))
+    st.subheader("Stock details")
+    by_name = {r["sym"].split(".")[0]: r for r in res["rows"]}
+    name = st.selectbox("Choose a stock", list(by_name))
+    r = by_name[name]
+    st.metric(name, f"₹{r['price']:,.2f}")
+    st.caption(f"Data up to {r['asof']:%d %b %H:%M} IST")
+    st.write(f"**{r['info']['Status']}**")
+    frame = st.radio("Timeframe", ["15m", "1H", "1D", "1W"], horizontal=True)
+    st.plotly_chart(chart(*r["data"], frame), width="stretch",
+                    config={"displayModeBar": False})
+    st.caption("Green areas are demand and red are supply (shown on 1H and 1D).")
+    labels = {"Plan": "Trade plan", "Rank": "Trend alignment", "Trend": "Trend",
+              "1D zone": "Daily zones", "1H zone": "1H zones", "Levels": "Support and resistance",
+              "15m": "EMA, volume and break levels", "Liquid.": "Liquidity", "FVG 15m": "15m FVG"}
+    for key, label in labels.items():
+        if key in r["info"]:
+            st.markdown(f"**{label}**")
+            st.text(r["info"][key].replace(" | ", "\n").replace("; ", "\n"))
+
+
+t1, t2, t3, t4 = st.tabs(["Scanner", "Journal", "AI", "Backtest"])
+with t1:
+    scanner_tab()
+with t2:
+    extras.journal_tab()
+with t3:
+    extras.ai_tab(st.session_state.get("result"))
+with t4:
+    extras.backtest_tab(load, symbols_from(text)[0])
