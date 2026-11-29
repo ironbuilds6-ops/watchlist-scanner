@@ -72,10 +72,14 @@ with st.expander("Watchlist and settings"):
     b.CAPITAL = c1.number_input("Capital ₹", 100.0, value=1000.0)
     b.MAX_RISK = c2.number_input("Max risk ₹", 1.0, value=25.0)
     b.LEVERAGE = c1.number_input("Margin (x)", 1.0, value=5.0)
-    b.BROKERAGE_PER_ORDER = c2.number_input("Brokerage ₹ per order", 0.0, value=5.0)
+    # defaults are Zerodha intraday: percentage brokerage (under ₹20 an order at this size)
+    # plus taxes, about 0.107% of the position per round trip, without slippage
+    b.BROKERAGE_PER_ORDER = c2.number_input("Flat brokerage ₹ per order", 0.0, value=0.0)
     b.MIN_RR = st.number_input("Minimum reward:risk after charges", 1.5, 4.0, 2.0, 0.1)
     b.OTHER_CHARGES_PCT = st.number_input(
-        "Taxes and slippage, % round trip", 0.0, value=0.06, format="%.3f") / 100
+        "Brokerage, taxes and slippage, % round trip", 0.0, value=0.107,
+        format="%.3f") / 100
+    st.caption("Set for Zerodha without slippage. Check current charges with your broker.")
 
 def scanner_tab():
     if st.button("Scan watchlist", type="primary", width="stretch"):
