@@ -433,6 +433,30 @@ def simulate(day, x):
                 best=(h[f:k + 1].max() - fill) / dist, worst=(l[f:k + 1].min() - fill) / dist)
 
 
+def facts(p, hours, day, k, entry, dist):
+    """What was knowable when the signal candle closed (prices mirrored for shorts)."""
+    m5, bar = p["m5"], day.iloc[k]
+    i = m5.index.get_loc(day.index[k])
+    usual = m5.Volume.iloc[max(i - 20, 0):i].mean()
+    before = m5.iloc[:m5.index.get_loc(day.index[0])]
+    levels, gap = [], np.nan
+    if len(before):
+        prev = before[before.index.date == before.index[-1].date()]
+        levels.append(prev.High.max())
+        gap = (day.Open.iloc[0] - prev.Close.iloc[-1]) / abs(prev.Close.iloc[-1]) * 100
+    h = hours.High.values
+    levels += [h[j] for j in range(2, len(h) - 2) if h[j] == h[j - 2:j + 3].max()]
+    above = [v for v in levels if v > entry]
+    spread = bar.High - bar.Low
+    return dict(
+        stop_pct=dist / abs(entry) * 100,
+        room_r=min((min(above) - entry) / dist, 9.99) if above else 9.99,
+        vol_ratio=bar.Volume / usual if usual > 0 else np.nan,
+        body=(bar.Close - bar.Open) / spread if spread > 0 else 0.0,
+        vwap_r=(bar.Close - bar.VWAP) / dist,
+        gap_pct=gap)
+
+
 def candidates(symbol, m5, h1, d1, reasons=None):
     """Affordable signals by date, long and short, with a 0-3 agreement score."""
     out = {}
@@ -464,7 +488,10 @@ def candidates(symbol, m5, h1, d1, reasons=None):
                          ("Charges small against the stop",
                           15 if share <= 0.6 else 8 if share <= 1.0 else 0, 15)]
                 parts = x["quality"] + parts
+                known = facts(p, hours, day, k, x["entry"], dist)
+                known.update(d1_agrees="1D trend" in agree, h1_agrees="1H trend" in agree)
                 out[date].append(dict(x, symbol=symbol, sign=sign, time=time, qty=qty,
+                                      facts=known,
                                       day=day, agree=agree, cost_share=share, parts=parts,
                                       score=int(sum(p[1] for p in parts))))
             if reasons is not None:
@@ -567,7 +594,13 @@ def trades(by_day, before, rr=None):
                                  exit=round(abs(r["exit"]), 2),
                                  exit_time=hm(c["day"].index[r["exit_k"]] + M5),
                                  reason=r["reason"], rupees=r["rupees"],
-                                 gross=r["gross"], net=r["net"], daily_pick=c is chosen))
+                                 gross=r["gross"], net=r["net"], daily_pick=c is chosen,
+                                 run_r=max((c["day"].High.iloc[r["fill_k"] + 1:r["exit_k"]]
+                                            .max() - r["fill"]) /
+                                           (r["fill"] - c["stop"]), 0)
+                                 if r["exit_k"] > r["fill_k"] + 1 else 0.0,
+                                 **{n: round(v, 2) if isinstance(v, float) else v
+                                    for n, v in c["facts"].items()}))
     return pd.DataFrame(rows)
 
 

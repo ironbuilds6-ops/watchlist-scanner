@@ -3,6 +3,7 @@ import pandas as pd
 import streamlit as st
 import chartview
 import daily
+import losses
 import strats as s
 import trading_bot as b
 
@@ -159,6 +160,8 @@ def backtest_tab(symbols):
         rows = [{label: name, **s.stats(g)} for name, g in groups if len(g)]
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
+    cut = dates[len(dates) * 2 // 3]
+    losses.section(x, stocks, cut)
     replay(x, by_day, rr)
 
     st.write("**By strategy**")
@@ -166,7 +169,6 @@ def backtest_tab(symbols):
     st.write("**Does a higher score do better?**")
     table(x.groupby("band"), "Score")
     st.write("**Older two thirds against the newest third**")
-    cut = dates[len(dates) * 2 // 3]
     table((("Older", x[x.date < cut]), ("Newest", x[x.date >= cut])), "Period")
     st.caption("Trust a filter only if it is positive in both periods with 30 or more "
                "trades in each. Trying many filters will make one look good by luck.")
