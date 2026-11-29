@@ -1,4 +1,4 @@
-"""Today's Trade tab: one pick a day from four strategies, an analysis of every stock,
+"""Today's Trade tab: one pick a day from two strategies, an analysis of every stock,
 and the past record of each strategy."""
 import pandas as pd
 import streamlit as st
@@ -110,7 +110,7 @@ def show_pick(c, r, today, now):
 
 
 def tab(symbols):
-    st.write("**One trade a day at most**, taken from your four strategies. Intraday only, "
+    st.write("**One trade a day at most**, taken from your two strategies. Intraday only, "
              "close by 15:10.")
     st.warning("A daily pick is not a high-probability promise. Read the past record below "
                "and paper trade first. Some days may have no trade.")
@@ -128,7 +128,7 @@ def tab(symbols):
     elif today and at.strftime("%H:%M") < s.LAST_SIGNAL:
         st.info("No trade yet. Check again just after the next 5-minute candle closes.")
     else:
-        st.info(f"None of the four strategies gave a trade on {last:%d %b}.")
+        st.info(f"Neither strategy gave a trade on {last:%d %b}.")
 
     st.subheader("Every stock analysed")
     table = []
@@ -162,16 +162,17 @@ def tab(symbols):
     st.subheader("Win rate by target")
     targets = s.by_target(by_day, at.date())
     st.dataframe(targets, hide_index=True, width="stretch")
-    st.caption("Same signals, only the target changed. A higher win rate can still lose "
-               "money after charges: check R_after.")
+    st.caption("Same signals, only the target changed. Win rate = target hits out of "
+               "target and stop hits. A higher rate can still lose money: check R_after.")
     st.download_button("Download target comparison", targets.to_csv(index=False),
                        "targets.csv", "text/csv")
 
     st.subheader("Past record (about 60 days)")
     every, daily = s.history(by_day, at.date())
     st.dataframe(s.summary(every, daily), hide_index=True, width="stretch")
-    st.caption("After estimated charges, without slippage. R is the amount risked: -0.20 "
-               "means an average loss of 20% of your risk per trade.")
+    st.caption("Win rate = target hits out of target and stop hits; 15:10 exits are not "
+               "counted in it. R and Net ₹ include every trade, after estimated charges, "
+               "without slippage.")
     if len(daily) and daily.net.mean() <= 0:
         st.error("The daily pick lost money in past data. Paper trade only.")
     if len(every):

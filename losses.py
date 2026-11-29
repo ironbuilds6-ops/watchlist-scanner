@@ -59,7 +59,7 @@ def split(x, cut):
 
 def numbers(x, name):
     return {f"{name} trades": len(x),
-            f"{name} win": f"{(x.net > 0).mean():.0%}" if len(x) else "-",
+            f"{name} win": s.record(x)["Win rate"],
             f"{name} R": round(x.net.mean(), 2) if len(x) else None}
 
 

@@ -5,14 +5,13 @@ import plotly.graph_objects as go
 import streamlit as st
 import daily
 import extras
-import playbook
 import setups
 import trading_bot as b
 import watchlist as w
 
 DEFAULT = ("RELIANCE, HDFCBANK, ICICIBANK, SBIN, WIPRO, PNB, UNIONBANK, IOC, NIFTYBEES, "
            "ADANIPOWER, POWERGRID, SAIL, TECHM, JSWSTEEL, CDSL, ADANIGREEN, BAJFINANCE, "
-           "AXISBANK, JPL")
+           "AXISBANK, JPL, NTPC, TATASTEEL, HINDALCO, ONGC, BEL, BANKBARODA")
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -143,10 +142,8 @@ def scanner_tab():
 
 
 names = symbols_from(text)[0]
-tp, td, ta, tb, t1, t2, t3 = st.tabs(["Playbook", "Today's Trade", "All Setups",
-                                      "Backtest", "Scanner", "Journal", "AI"])
-with tp:
-    playbook.tab()
+td, ta, tb, t1, t2, t3 = st.tabs(["Today's Trade", "All Setups", "Backtest", "Scanner",
+                                  "Journal", "AI"])
 with td:
     daily.tab(names)
 with ta:

@@ -88,6 +88,9 @@ def figure(c, goal, full=False, result=None):
     fig.add_trace(go.Scatter(x=x, y=day.EMA.abs(), name="20 EMA",
                              line=dict(color="#1e9bd7", width=1.6)), 1, 1)
 
+    if c["strategy"] == "REJ":                    # this strategy also filters on the 60 EMA
+        fig.add_trace(go.Scatter(x=x, y=day.E60.abs(), name="60 EMA",
+                                 line=dict(color="#555555", width=1.4)), 1, 1)
     bars = ["#b8bec6"] * n
     placed, levels = [], [abs(c["entry"]), abs(c["stop"]), abs(goal)]
     # reward and risk areas, drawn from the signal onwards
@@ -189,8 +192,9 @@ def show(c, goal, key, result=None):
     view = st.radio("Chart view", ["Setup", "Full day"], horizontal=True, key="view_" + key)
     st.plotly_chart(figure(c, goal, view == "Full day", result), width="stretch",
                     config={"displayModeBar": False}, key="fig_" + key)
-    st.caption("Orange line: VWAP. Blue line: 20 EMA. Dotted vertical line: signal; "
-               "everything to its right happened afterwards. Bottom bars: volume.")
+    extra = " Grey line: 60 EMA." if c["strategy"] == "REJ" else ""
+    st.caption("Orange line: VWAP. Blue line: 20 EMA." + extra + " Dotted vertical line: "
+               "signal; everything to its right happened afterwards. Bottom bars: volume.")
     st.write("**Setup: why the trade was taken**")
     st.markdown("\n".join(f"{i}. {text}" for i, text in enumerate(steps(c), 1)))
     if result and "fill_k" in result:

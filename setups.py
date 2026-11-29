@@ -1,4 +1,4 @@
-"""All Setups tab (every signal, scored) and the Backtest tab for the four strategies."""
+"""All Setups tab (every signal, scored) and the Backtest tab for the two strategies."""
 import pandas as pd
 import streamlit as st
 import chartview
@@ -37,9 +37,10 @@ def card(c, result, today, now, past):
         if len(same) < 30:
             st.caption(f"Past trades in this score band: {len(same)}, too few to judge.")
         else:
-            text = (f"Past {len(same)} trades in this score band: "
-                    f"{(same.net > 0).mean():.0%} won after charges, "
-                    f"average {same.net.mean():+.2f}R.")
+            r = s.record(same)
+            text = (f"Past {len(same)} trades in this score band: {r['Won']} won, "
+                    f"{r['Lost']} lost (win rate {r['Win rate']}), average "
+                    f"{same.net.mean():+.2f}R after charges.")
             (st.error if same.net.mean() <= 0 else st.info)(text)
         with st.expander("Analysis, score and chart"):
             st.write("**Why:** " + c["why"])
@@ -58,11 +59,11 @@ def replay(x, by_day, rr):
     st.subheader("Replay a trade")
     c1, c2 = st.columns(2)
     stock = c1.selectbox("Stock", ["All"] + sorted(x.symbol.unique()), key="rp_stock")
-    outcome = c2.selectbox("Result", ["All", "Winners", "Losers"], key="rp_out")
+    outcome = c2.selectbox("Result", ["All", "Won", "Lost", "15:10 exit"], key="rp_out")
     if stock != "All":
         x = x[x.symbol == stock]
     if outcome != "All":
-        x = x[(x.net > 0) == (outcome == "Winners")]
+        x = x[x.reason == {"Won": "target", "Lost": "stop", "15:10 exit": "time"}[outcome]]
     if not len(x):
         st.info("No trades match.")
         return
@@ -98,7 +99,7 @@ def replay(x, by_day, rr):
 
 
 def setups_tab(symbols):
-    st.write("**Every trade that matches one of your four strategies**, highest score first.")
+    st.write("**Every trade that matches one of your two strategies**, highest score first.")
     st.caption("Score = setup quality (50) + 1D, 1H, VWAP and charges (50). It ranks "
                "setups. It is not a win probability; the Backtest tab shows if it works.")
     data = daily.get_data(symbols, "setups")
@@ -123,7 +124,7 @@ def setups_tab(symbols):
 
 
 def backtest_tab(symbols):
-    st.write("**Backtest of all four strategies** on about 60 days of 5-minute data.")
+    st.write("**Backtest of your two strategies** on about 60 days of 5-minute data.")
     data = daily.get_data(symbols, "backtest")
     if not data:
         return
@@ -152,9 +153,14 @@ def backtest_tab(symbols):
                "estimated charges, no slippage. R is the amount risked.")
     total = s.stats(x)
     c1, c2, c3 = st.columns(3)
-    c1.metric("Trades", total["Trades"])
-    c2.metric("Won after charges", total["Win after charges"])
+    c1.metric("Won", total["Won"])
+    c2.metric("Lost", total["Lost"])
+    c3.metric("Win rate", total["Win rate"])
+    c1.metric("15:10 exits", total["15:10 exits"])
+    c2.metric("Net ₹ (all trades)", total["Net ₹"])
     c3.metric("Average R", f"{total['R after']:+.2f}")
+    st.caption("Win rate counts only target hits (won) and stop hits (lost). Net ₹ and "
+               "R include every trade, after charges: judge profit by those.")
 
     def table(groups, label):
         rows = [{label: name, **s.stats(g)} for name, g in groups if len(g)]
