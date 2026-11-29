@@ -102,10 +102,25 @@ def tier(value, levels, default):
     return default
 
 
-def order(strategy, k, kind, entry, stop, why, rr=None, target=None, bars=1, quality=()):
+def point(a, y, side, text):
+    """Chart marker at candle a. side -1 draws it under the price, +1 over it (long view)."""
+    return dict(kind="point", a=int(a), y=y, side=side, text=text)
+
+
+def line(a, b, y, text):
+    return dict(kind="line", a=int(a), b=b, y=y, text=text)
+
+
+def box(a, b, y, y2, text):
+    return dict(kind="box", a=int(a), b=b, y=y, y2=y2, text=text)
+
+
+def order(strategy, k, kind, entry, stop, why, rr=None, target=None, bars=1, quality=(),
+          marks=()):
     """k is the 5m candle (position in the day) whose close gives the signal."""
     return dict(strategy=strategy, k=k, kind=kind, entry=entry, stop=stop, rr=rr,
-                target=target, bars=bars, why=why, quality=list(quality))
+                target=target, bars=bars, why=why, quality=list(quality),
+                marks=list(marks))
 
 
 def sweep(day, prev_low, body, reach=None):
@@ -127,10 +142,24 @@ def sweep(day, prev_low, body, reach=None):
         if c[j] - o[j] >= 1.5 * body[j] and l[j + 1] > h[j - 1]:
             mark(reach, 3)
             mid = (h[j - 1] + l[j + 1]) / 2
+            at = k + int(np.argmin(l[k:r + 1]))
+            t = day.index
+            marks = [
+                line(0, None, prev_low, f"Yesterday's {{low}} {abs(prev_low):.2f}. Many stop "
+                     "orders rest just {below} it."),
+                point(at, low, -1, f"Liquidity sweep ({hm(t[at])}): price reached "
+                      f"{abs(low):.2f}, {{below}} yesterday's {{low}}."),
+                point(r, h[r], 1, f"Closed back inside yesterday's range ({hm(t[r] + M5)})."),
+                point(j, o[j], -1, f"Strong {{up}} candle ({hm(t[j])}), body "
+                      f"{(c[j] - o[j]) / body[j]:.1f}x the recent average."),
+                box(j - 1, j + 13, h[j - 1], l[j + 1], "Fair value gap "
+                    f"{abs(h[j - 1]):.2f} to {abs(l[j + 1]):.2f}. Entry is the middle "
+                    f"({abs(mid):.2f}); stop is just {{below}} the sweep.")]
             return order("SWEEP", j + 1, "limit", mid, low - 3 * TICK,
                          f"Swept previous day level {abs(prev_low):.2f} at {hm(day.index[k])}, "
                          "closed back inside, then a strong candle left a fair value gap. "
-                         "Entry is the middle of the gap.", rr=2.5, bars=12, quality=[
+                         "Entry is the middle of the gap.", rr=2.5, bars=12, marks=marks,
+                         quality=[
                              ("Fast close back inside", {0: 15, 1: 10}.get(r - k, 5), 15),
                              ("Strength of the reversal candle",
                               tier((c[j] - o[j]) / body[j], [(2.5, 20), (2.0, 14)], 8), 20),
@@ -170,9 +199,27 @@ def pullback(day, m15_day, reach=None):
         mark(reach, 1 + passed)
         if touched and held and quiet and (engulf or hammer) and c[i] > vw[i]:
             stop = l[i - 5:i + 1].min() - TICK
+            at = i - 5 + int(np.argmin(l[i - 5:i + 1]))
+            fell = v[i - 3:i].mean() / v[i - 6:i - 3].mean()
+            lines = [n for n, series in (("20 EMA", ema), ("VWAP", vw)) if any(
+                l[k] <= series[k] + abs(vw[k]) * 0.001 for k in range(i - 2, i + 1))]
+            marks = [
+                dict(kind="note", text="15m trend: price {above} the 20 EMA and VWAP, and "
+                     "the 20 EMA {above} VWAP."),
+                box(i - 2, i, l[i - 2:i + 1].min(), h[i - 2:i + 1].max(),
+                    "Pullback to the " + (" and ".join(lines) or "20 EMA / VWAP")
+                    + " without a strong close {below} VWAP."),
+                dict(kind="volume", a=i - 6, split=i - 3, b=i - 1,
+                     text=f"Volume fell: the orange bars average {fell:.0%} of the purple "
+                     "bars before them."),
+                point(i, h[i], 1, f"{'Engulfing' if engulf else 'Hammer'} candle closed at "
+                      f"{hm(now)}: this is the trigger."),
+                point(at, l[at], -1, f"Pullback swing {{low}} {abs(l[at]):.2f}: the stop sits "
+                      "just beyond it.")]
             return order("VWAP", i, "market", c[i], stop,
                          f"15m trend above 20 EMA and VWAP; quiet pullback, then a "
                          f"{'engulfing' if engulf else 'hammer'} candle at {hm(now)}.", rr=2.0,
+                         marks=marks,
                          quality=[
                              ("How quiet the pullback was",
                               tier(-v[i - 3:i].mean() / v[i - 6:i - 3].mean(),
@@ -202,10 +249,21 @@ def opening_range(day, m15_day, reach=None):
             k = day.index.searchsorted(close_time) - 1
             if k < 0 or day.index[k] + M5 != close_time:
                 return None
-            return order("ORB", k, "market", bar.Close, (top + bottom) / 2,
+            mid = (top + bottom) / 2
+            size_pc = (top - bottom) / abs(first.Close)
+            marks = [
+                box(0, 2, bottom, top, f"Opening range 9:15 to 9:30: {abs(bottom):.2f} and "
+                    f"{abs(top):.2f} (size {size_pc:.1%})."),
+                line(3, None, top, f"Breakout line: the range {{high}} {abs(top):.2f}."),
+                line(3, None, mid, f"Range middle {abs(mid):.2f}: the stop."),
+                point(k, bar.High, 1, f"Breakout: the 15m candle closed at "
+                      f"{abs(bar.Close):.2f} ({hm(close_time)}), {{above}} the range and VWAP."),
+                dict(kind="volume", a=k - 2, split=None, b=k, text="Breakout volume (orange "
+                     f"bars) was {bar.Volume / bar.VOLAVG:.1f}x the 20-candle 15m average.")]
+            return order("ORB", k, "market", bar.Close, mid,
                          f"15m candle closed beyond the opening range {abs(top):.2f} at "
                          f"{hm(close_time)} with {bar.Volume / bar.VOLAVG:.1f}x volume, "
-                         "on the right side of VWAP.", rr=2.0, quality=[
+                         "on the right side of VWAP.", rr=2.0, marks=marks, quality=[
                              ("Breakout volume",
                               tier(bar.Volume / bar.VOLAVG, [(3, 20), (2, 14)], 8), 20),
                              ("Narrow opening range",
@@ -248,18 +306,36 @@ def zone_choch(day, zones, supply, now_day, reach=None):
                 continue
             mark(reach, 4)
             target = entry + 3 * dist
+            cap = None
             ahead = [s["bot"] for s in supply if s["made"] <= now_day and
                      (s["broken"] is None or s["broken"] >= now_day) and s["bot"] > entry]
             if ahead:
-                target = min(target, min(ahead))
+                if min(ahead) < target:
+                    target = cap = min(ahead)
             if target - entry < 1.5 * dist:
                 continue
             mark(reach, 5)
+            times, first_high, ob = day.index, highs[-1], bears[-1]
+            marks = [
+                box(0, None, z["bot"], z["top"], "Untested 1H {demand} zone "
+                    f"{abs(z['bot']):.2f} and {abs(z['top']):.2f}."),
+                point(t0, h[t0], 1, f"Price entered the zone ({hm(times[t0])})."),
+                point(m, l[m], -1, f"Swing {{low}} inside the zone {abs(l[m]):.2f}: the stop "
+                      "sits just beyond it."),
+                line(first_high, t, level, f"Structure level {abs(level):.2f}: the last 5m "
+                     "swing {high} before that."),
+                point(t, h[t], 1, f"Change of character: a candle closed {{above}} the level "
+                      f"({hm(times[t] + M5)})."),
+                box(ob, t + 12, l[ob], h[ob], f"Origin candle ({hm(times[ob])}): entry at "
+                    f"{abs(entry):.2f} when price retests it.")]
+            if cap is not None:
+                marks.append(line(t, None, cap, f"Next 1H {{supply}} zone at {abs(cap):.2f} "
+                                  "limits the target."))
             return order("ZONE", t, "limit", entry, stop,
                          f"Price returned to an untested 1H zone {abs(z['bot']):.2f} / "
                          f"{abs(z['top']):.2f}, then changed character at "
                          f"{hm(day.index[t] + M5)}. Entry is a retest of the origin candle.",
-                         target=target, bars=12, quality=[
+                         target=target, bars=12, marks=marks, quality=[
                              ("Room to the target",
                               tier((target - entry) / dist, [(2.99, 20), (2.0, 12)], 6), 20),
                              ("Narrow zone",

@@ -1,8 +1,8 @@
 """Today's Trade tab: one pick a day from four strategies, an analysis of every stock,
 and the past record of each strategy."""
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
+import chartview
 import scorer
 import strats as s
 import trading_bot as b
@@ -58,25 +58,6 @@ def get_data(symbols, key):
     return data
 
 
-def chart(c, goal):
-    day = c["day"]
-    sign = c["sign"]
-    x = day.index.strftime("%H:%M")
-    prices = flip(day) if sign == -1 else day
-    fig = go.Figure([
-        go.Candlestick(x=x, open=prices.Open, high=prices.High, low=prices.Low,
-                       close=prices.Close, name="Price"),
-        go.Scatter(x=x, y=day.VWAP.abs(), name="VWAP", line=dict(color="#e08a00")),
-        go.Scatter(x=x, y=day.EMA.abs(), name="20 EMA", line=dict(color="#1e9bd7"))])
-    for level, color, label in ((c["entry"], "#1e9bd7", "Entry"), (c["stop"], "red", "Stop"),
-                                (goal, "green", "Target")):
-        fig.add_hline(y=abs(level), line_color=color, line_dash="dash", annotation_text=label)
-    fig.update_layout(height=430, margin=dict(l=0, r=0, t=10, b=0), dragmode=False,
-                      xaxis=dict(type="category", nticks=5, rangeslider_visible=False),
-                      yaxis=dict(side="right", fixedrange=True), showlegend=False)
-    return fig
-
-
 def status_text(c, r, today, now):
     if not today:
         return "info", f"LAST SESSION ({c['time']:%d %b}). For study only, do not place it."
@@ -125,8 +106,7 @@ def show_pick(c, r, today, now):
         if r["status"] in ("open", "closed"):
             word = "Result" if r["status"] == "closed" else "So far"
             st.write(f"{word}: {r['net']:+.2f}R after charges")
-        st.plotly_chart(chart(c, goal), width="stretch", config={"displayModeBar": False},
-                        key="pick_chart")
+        chartview.show(c, goal, "pick")
 
 
 def tab(symbols):

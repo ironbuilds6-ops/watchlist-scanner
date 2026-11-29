@@ -1,6 +1,7 @@
 """All Setups tab (every signal, scored) and the Backtest tab for the four strategies."""
 import pandas as pd
 import streamlit as st
+import chartview
 import daily
 import strats as s
 import trading_bot as b
@@ -44,9 +45,7 @@ def card(c, result, today, now, past):
             st.dataframe(pd.DataFrame(c["parts"], columns=["Check", "Points", "Out of"]),
                          hide_index=True, width="stretch")
             if st.toggle("Show chart", key=f"ch{c['symbol']}{c['strategy']}{c['sign']}"):
-                st.plotly_chart(daily.chart(c, goal), width="stretch",
-                                config={"displayModeBar": False},
-                                key=f"fig{c['symbol']}{c['strategy']}{c['sign']}")
+                chartview.show(c, goal, f"{c['symbol']}{c['strategy']}{c['sign']}")
 
 
 def setups_tab(symbols):
