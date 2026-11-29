@@ -18,7 +18,46 @@ def steps(c):
     return [m["text"].format(**WORDS[c["sign"]]) for m in c["marks"]]
 
 
-def figure(c, goal, full=False):
+REASONS = {"target": "Target hit", "stop": "Stop hit",
+           "time": "Closed at the 15:10 square-off", "open": "Still open"}
+
+
+def execution(c, r):
+    """Plain-language account of how a filled trade played out."""
+    t, sign = c["day"].index, c["sign"]
+    buy, sell = ("Buy", "Sell") if sign == 1 else ("Sell (short)", "Buy back")
+    kind = "limit" if c["kind"] == "limit" else "market"
+    lines = [f"**Signal** {c['time']:%H:%M}: {kind} order, planned entry "
+             f"{abs(c['entry']):.2f}.",
+             f"**Entry:** {buy} {r['qty']} at {abs(r['fill']):.2f} in the "
+             f"{t[r['fill_k']]:%H:%M} candle. Stop {abs(c['stop']):.2f}, target "
+             f"{abs(r['goal']):.2f}.",
+             f"**While open:** best move {max(r['best'], 0):+.2f}R, worst "
+             f"{min(r['worst'], 0):+.2f}R (candle extremes, before charges)."]
+    done = f"**Exit:** {REASONS[r['reason']]}. "
+    if r["status"] == "closed":
+        done += (f"{sell} at {abs(r['exit']):.2f} in the "
+                 f"{t[r['exit_k']]:%H:%M} candle.")
+    else:
+        done += f"Latest price {abs(r['exit']):.2f}."
+    low = c["day"].Low.iloc[r["exit_k"]]
+    if r["reason"] == "target" and low > r["goal"]:
+        done += (" This candle traded wholly beyond the target, so the exit is counted "
+                 "at the target price, not at a better one.")
+    if r["both"]:
+        done += " Stop and target were both inside this candle, so the stop is counted."
+    lines.append(done)
+    if r["qty"]:
+        move = r["rupees"] + r["cost"]
+        lines.append(f"**Money:** price {'gain' if move >= 0 else 'loss'} ₹{abs(move):.1f}, "
+                     f"charges ₹{r['cost']:.1f}, **net {'+' if r['rupees'] >= 0 else '−'}"
+                     f"₹{abs(r['rupees']):.1f}** ({r['net']:+.2f}R).")
+    else:
+        lines.append("**Money:** no quantity fits your risk at this fill price.")
+    return lines
+
+
+def figure(c, goal, full=False, result=None):
     day, sign, k = c["day"], c["sign"], c["k"]
     n = len(day)
     x = list(day.index.strftime("%H:%M"))
@@ -30,6 +69,9 @@ def figure(c, goal, full=False):
         starts.append(0)                          # opening range must stay visible
     first = 0 if full else max(0, min(starts + [k]) - 6)
     last = n - 1 if full else min(n - 1, k + 30)
+    done = result if result and "fill_k" in result else None
+    if done and not full:
+        last = min(n - 1, max(k + 12, done["exit_k"] + 6))
     view = prices.iloc[first:last + 1]
     pad = float((view.High - view.Low).median()) * 1.4 or abs(c["entry"]) * 0.001
 
@@ -51,8 +93,11 @@ def figure(c, goal, full=False):
     # reward and risk areas, drawn from the signal onwards
     end = max(last, min(n - 1, k + 12)) + 0.5
     start = min(k + 0.5, end - 1)
+    stop_at = end
+    if done:                                      # shade only while the trade was open
+        start, stop_at = done["fill_k"] - 0.5, done["exit_k"] + 0.5
     for other, color in ((goal, "green"), (c["stop"], "red")):
-        fig.add_shape(type="rect", x0=start, x1=end, y0=abs(c["entry"]), y1=abs(other),
+        fig.add_shape(type="rect", x0=start, x1=stop_at, y0=abs(c["entry"]), y1=abs(other),
                       fillcolor=color, opacity=0.09, line_width=0, layer="below", row=1, col=1)
     for level, color, label in ((c["entry"], "#1565c0", "Entry"), (c["stop"], "#d32f2f", "Stop"),
                                 (goal, "#2e7d32", "Target")):
@@ -103,10 +148,32 @@ def figure(c, goal, full=False):
                 levels.append(abs(m["y"]))
                 badge(a + 1, m["y"], 1, number, color)
     fig.add_trace(go.Bar(x=x, y=day.Volume, marker_color=bars, name="Volume"), 2, 1)
+    if done:
+        a, z = done["fill_k"], done["exit_k"]
+        won = pd.notna(done["rupees"]) and done["rupees"] > 0
+        spots = [(a, abs(done["fill"]), "IN", "#111111", "triangle-right"),
+                 (z, abs(done["exit"]), "OUT" if done["status"] == "closed" else "NOW",
+                  "#14946f" if won else "#e0433b", "x")]
+        fig.add_trace(go.Scatter(x=[x[a], x[z]], y=[spots[0][1], spots[1][1]], mode="lines",
+                                 line=dict(color="#111111", width=1.5, dash="dot"),
+                                 hoverinfo="skip"), 1, 1)
+        above = 1 if spots[0][1] >= spots[1][1] else -1      # is IN the higher price?
+        for (i, price, word, color, symbol), lift, lean in zip(spots, (above, -above), (-1, 1)):
+            levels.append(price)
+            fig.add_trace(go.Scatter(x=[x[i]], y=[price], mode="markers", hoverinfo="text",
+                                     hovertext=f"{word} {price:.2f}",
+                                     marker=dict(size=13, color=color, symbol=symbol,
+                                                 line=dict(color="white", width=1))), 1, 1)
+            # keep the label inside the chart near either edge
+            share = (i - first) / max(end - first, 1)
+            side = 48 if share < 0.25 else -48 if share > 0.75 else 48 * lean
+            fig.add_annotation(x=x[i], y=price, text=f"<b>{word} {price:.2f}</b>", ax=side,
+                               ay=-38 * lift, arrowcolor=color, arrowwidth=1.5,
+                               bgcolor=color, font=dict(color="white", size=11), row=1, col=1)
 
     low = min([float(view.Low.abs().min()), float(view.High.abs().min())] + levels)
     high = max([float(view.Low.abs().max()), float(view.High.abs().max())] + levels)
-    edge = (high - low) * 0.05
+    edge = (high - low) * (0.14 if done else 0.05)       # room for the IN and OUT labels
     fig.update_xaxes(type="category", range=[first - 0.5, end], nticks=5,
                      rangeslider_visible=False)
     fig.update_yaxes(side="right", fixedrange=True)
@@ -118,10 +185,14 @@ def figure(c, goal, full=False):
     return fig
 
 
-def show(c, goal, key):
+def show(c, goal, key, result=None):
     view = st.radio("Chart view", ["Setup", "Full day"], horizontal=True, key="view_" + key)
-    st.plotly_chart(figure(c, goal, view == "Full day"), width="stretch",
+    st.plotly_chart(figure(c, goal, view == "Full day", result), width="stretch",
                     config={"displayModeBar": False}, key="fig_" + key)
     st.caption("Orange line: VWAP. Blue line: 20 EMA. Dotted vertical line: signal; "
                "everything to its right happened afterwards. Bottom bars: volume.")
+    st.write("**Setup: why the trade was taken**")
     st.markdown("\n".join(f"{i}. {text}" for i, text in enumerate(steps(c), 1)))
+    if result and "fill_k" in result:
+        st.write("**Execution: what happened**")
+        st.markdown("\n".join(f"- {line}" for line in execution(c, result)))

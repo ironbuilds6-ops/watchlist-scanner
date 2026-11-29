@@ -407,25 +407,30 @@ def simulate(day, x):
             if n >= s + x["bars"]:
                 return dict(status="cancelled", at=idx[s + x["bars"] - 1] + M5)
             return dict(status="pending")
-    exit_px, status = None, "closed"
+    exit_px, status, reason = None, "closed", None
     for k in range(f, n):
         if l[k] <= stop:
-            exit_px = min(o[k], stop) if k > f else stop
+            exit_px, reason = (min(o[k], stop) if k > f else stop), "stop"
         elif h[k] >= goal and (k > f or x["kind"] == "market"):
-            exit_px = goal
+            exit_px, reason = goal, "target"
         elif hm(idx[k]) >= EXIT_BAR:
-            exit_px = c[k]
+            exit_px, reason = c[k], "time"
         if exit_px is not None:
             break
     if exit_px is None:
-        exit_px, status = c[-1], "open"
+        exit_px, status, reason, k = c[-1], "open", "open", n - 1
     dist, price = fill - stop, abs(fill)
     qty = size(price, dist)
-    net = np.nan
+    net, cost, rupees = np.nan, 0.0, np.nan
     if qty:
         cost = b.charges(price, qty)
-        net = (qty * (exit_px - fill) - cost) / (qty * dist + cost)
-    return dict(status=status, fill=fill, goal=goal, gross=(exit_px - fill) / dist, net=net)
+        rupees = qty * (exit_px - fill) - cost
+        net = rupees / (qty * dist + cost)
+    both = reason == "stop" and h[k] >= goal
+    return dict(status=status, fill=fill, goal=goal, gross=(exit_px - fill) / dist, net=net,
+                fill_k=f, exit_k=k, exit=exit_px, reason=reason, qty=qty, cost=cost,
+                rupees=rupees, both=both,
+                best=(h[f:k + 1].max() - fill) / dist, worst=(l[f:k + 1].min() - fill) / dist)
 
 
 def candidates(symbol, m5, h1, d1, reasons=None):
@@ -558,7 +563,10 @@ def trades(by_day, before, rr=None):
                                  score=c["score"], band=band(c["score"]),
                                  entry=round(abs(r["fill"]), 2),
                                  stop=round(abs(c["stop"]), 2),
-                                 target=round(abs(r["goal"]), 2), qty=c["qty"],
+                                 target=round(abs(r["goal"]), 2), qty=r["qty"],
+                                 exit=round(abs(r["exit"]), 2),
+                                 exit_time=hm(c["day"].index[r["exit_k"]] + M5),
+                                 reason=r["reason"], rupees=r["rupees"],
                                  gross=r["gross"], net=r["net"], daily_pick=c is chosen))
     return pd.DataFrame(rows)
 

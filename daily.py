@@ -106,7 +106,7 @@ def show_pick(c, r, today, now):
         if r["status"] in ("open", "closed"):
             word = "Result" if r["status"] == "closed" else "So far"
             st.write(f"{word}: {r['net']:+.2f}R after charges")
-        chartview.show(c, goal, "pick")
+        chartview.show(c, goal, "pick", r)
 
 
 def tab(symbols):

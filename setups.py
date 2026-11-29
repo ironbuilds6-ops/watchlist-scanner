@@ -45,7 +45,55 @@ def card(c, result, today, now, past):
             st.dataframe(pd.DataFrame(c["parts"], columns=["Check", "Points", "Out of"]),
                          hide_index=True, width="stretch")
             if st.toggle("Show chart", key=f"ch{c['symbol']}{c['strategy']}{c['sign']}"):
-                chartview.show(c, goal, f"{c['symbol']}{c['strategy']}{c['sign']}")
+                chartview.show(c, goal, f"{c['symbol']}{c['strategy']}{c['sign']}", result)
+
+
+def step(by, count):
+    st.session_state.rp_i = (st.session_state.get("rp_i", 0) + by) % count
+
+
+def replay(x, by_day, rr):
+    """Shows any past trade on the chart, with its setup and execution."""
+    st.subheader("Replay a trade")
+    c1, c2 = st.columns(2)
+    stock = c1.selectbox("Stock", ["All"] + sorted(x.symbol.unique()), key="rp_stock")
+    outcome = c2.selectbox("Result", ["All", "Winners", "Losers"], key="rp_out")
+    if stock != "All":
+        x = x[x.symbol == stock]
+    if outcome != "All":
+        x = x[(x.net > 0) == (outcome == "Winners")]
+    if not len(x):
+        st.info("No trades match.")
+        return
+    rows = x.sort_values(["date", "time"], ascending=False).to_dict("records")
+    if st.session_state.get("rp_i", 0) >= len(rows):
+        st.session_state.rp_i = 0
+
+    def label(i):
+        r = rows[i]
+        return (f"{r['date']:%d %b} {r['time']} {r['symbol']} {r['side']} "
+                f"{r['net']:+.2f}R · {r['strategy']}")
+
+    i = st.selectbox(f"Trade ({len(rows)} found, newest first)", range(len(rows)),
+                     format_func=label, key="rp_i")
+    b1, b2 = st.columns(2)
+    b1.button("◀ Newer", on_click=step, args=(-1, len(rows)), width="stretch")
+    b2.button("Older ▶", on_click=step, args=(1, len(rows)), width="stretch")
+    r = rows[i]
+    c = next(c for c in by_day[r["date"]] if c["symbol"] == r["symbol"]
+             and s.NAMES[c["strategy"]] == r["strategy"]
+             and (c["sign"] == 1) == (r["side"] == "LONG"))
+    if rr is not None:
+        c = dict(c, target=None, rr=rr)
+    result = s.simulate(c["day"], c)
+    with st.container(border=True):
+        st.write(f"**{r['symbol']} {r['side']} · {r['date']:%d %b %Y} · "
+                 f"score {r['score']}/100**")
+        st.write(r["strategy"])
+        (st.success if r["rupees"] > 0 else st.error)(
+            f"{chartview.REASONS[r['reason']]}: {'+' if r['rupees'] > 0 else '−'}"
+            f"₹{abs(r['rupees']):.1f} ({r['net']:+.2f}R) after charges")
+        chartview.show(c, result["goal"], "replay", result)
 
 
 def setups_tab(symbols):
@@ -110,6 +158,8 @@ def backtest_tab(symbols):
     def table(groups, label):
         rows = [{label: name, **s.stats(g)} for name, g in groups if len(g)]
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+    replay(x, by_day, rr)
 
     st.write("**By strategy**")
     table(x.groupby("strategy"), "Strategy")
