@@ -6,6 +6,7 @@ import streamlit as st
 import daily
 import extras
 import setups
+import tomorrow
 import trading_bot as b
 import watchlist as w
 
@@ -146,8 +147,10 @@ def scanner_tab():
 
 
 names = symbols_from(text)[0]
-td, ta, tb, t1, t2, t3 = st.tabs(["Today's Trade", "All Setups", "Backtest", "Scanner",
-                                  "Journal", "AI"])
+tm, td, ta, tb, t1, t2, t3 = st.tabs(["Tomorrow", "Today's Trade", "All Setups",
+                                      "Backtest", "Scanner", "Journal", "AI"])
+with tm:
+    tomorrow.tab(names)
 with td:
     daily.tab(names)
 with ta:
